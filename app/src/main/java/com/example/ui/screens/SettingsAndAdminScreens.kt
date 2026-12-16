@@ -102,7 +102,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(user?.displayName ?: "Member", style = MaterialTheme.typography.titleLarge)
                             Text("@${user?.username ?: "member"} • ${user?.role?.name}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                            Text(user?.phoneE164 ?: "", style = MaterialTheme.typography.bodySmall, fontFamily = SamMonoFont, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(user?.email ?: "", style = MaterialTheme.typography.bodySmall, fontFamily = SamMonoFont, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -472,8 +472,8 @@ private fun AdminPanelDialog(
     onDismiss: () -> Unit
 ) {
     var tabIndex by remember { mutableIntStateOf(0) }
-    var targetPhoneInput by remember { mutableStateOf("") }
-    var allowPhoneInput by remember { mutableStateOf("+880") }
+    var targetEmailInput by remember { mutableStateOf("") }
+    var allowEmailInput by remember { mutableStateOf("") }
     var allowNoteInput by remember { mutableStateOf("") }
 
     AlertDialog(
@@ -507,7 +507,7 @@ private fun AdminPanelDialog(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("${acc.displayName} (@${acc.username})", style = MaterialTheme.typography.bodyMedium)
-                                    Text("${acc.phoneMasked} • ${acc.status.name}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                    Text("${acc.emailMasked} • ${acc.status.name}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                                 }
                                 IconButton(onClick = { viewModel.updateAccountApproval(acc.id, ApprovalStatus.APPROVED) }) {
                                     Icon(Icons.Default.Check, contentDescription = "Approve", tint = SamEncryptedTeal)
@@ -520,18 +520,23 @@ private fun AdminPanelDialog(
                     }
                     1 -> {
                         OutlinedTextField(
-                            value = targetPhoneInput,
-                            onValueChange = { targetPhoneInput = it },
-                            label = { Text("Optional Target Phone (+880...)") },
+                            value = targetEmailInput,
+                            onValueChange = { targetEmailInput = it },
+                            label = { Text("Optional Target Email (name@domain.com)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("admin_target_email_input")
                         )
                         Button(
                             onClick = {
-                                viewModel.generateInvitationCode(targetPhoneInput)
-                                targetPhoneInput = ""
+                                viewModel.generateInvitationCode(targetEmailInput)
+                                targetEmailInput = ""
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("admin_generate_invite_button")
                         ) {
                             Text("Generate Hashed Invite Code")
                         }
@@ -543,7 +548,8 @@ private fun AdminPanelDialog(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(inv.codePreview, fontFamily = SamMonoFont, style = MaterialTheme.typography.bodyMedium)
-                                    Text("${inv.status} • SHA256:${inv.codeHashShort}", style = MaterialTheme.typography.bodySmall)
+                                    val targetPart = inv.targetEmail?.let { " • $it" }.orEmpty()
+                                    Text("${inv.status}$targetPart • SHA256:${inv.codeHashShort}", style = MaterialTheme.typography.bodySmall)
                                 }
                                 if (inv.status == "active") {
                                     TextButton(onClick = { viewModel.revokeInvitation(inv.id) }) {
@@ -553,13 +559,17 @@ private fun AdminPanelDialog(
                             }
                         }
                         HorizontalDivider()
-                        Text("Approved Numbers Allowlist", style = MaterialTheme.typography.labelMedium)
+                        Text("Approved Emails Allowlist", style = MaterialTheme.typography.labelMedium)
                         OutlinedTextField(
-                            value = allowPhoneInput,
-                            onValueChange = { allowPhoneInput = it },
-                            label = { Text("Phone E.164") },
+                            value = allowEmailInput,
+                            onValueChange = { allowEmailInput = it },
+                            label = { Text("Email Address") },
+                            placeholder = { Text("member@company.com") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("admin_allow_email_input")
                         )
                         OutlinedTextField(
                             value = allowNoteInput,
@@ -570,15 +580,18 @@ private fun AdminPanelDialog(
                         )
                         OutlinedButton(
                             onClick = {
-                                viewModel.addApprovedNumber(allowPhoneInput, allowNoteInput)
+                                viewModel.addApprovedEmail(allowEmailInput, allowNoteInput)
+                                allowEmailInput = ""
                                 allowNoteInput = ""
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("admin_add_approved_email_button")
                         ) {
-                            Text("Add Approved Number")
+                            Text("Add Approved Email")
                         }
-                        state.approvedNumbers.forEach { num ->
-                            Text("• ${num.phoneE164} (${num.note})", style = MaterialTheme.typography.bodySmall, fontFamily = SamMonoFont)
+                        state.approvedEmails.forEach { entry ->
+                            Text("• ${entry.email} (${entry.note})", style = MaterialTheme.typography.bodySmall, fontFamily = SamMonoFont)
                         }
                     }
                     2 -> {

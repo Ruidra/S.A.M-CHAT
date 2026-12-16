@@ -7,10 +7,10 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.auth.InviteVerifyOutcome
-import com.example.auth.OtpRequestOutcome
-import com.example.auth.OtpVerifyOutcome
-import com.example.auth.PhoneOtpAuthService
+import com.example.auth.EmailInviteOutcome
+import com.example.auth.EmailOtpAuthService
+import com.example.auth.EmailOtpRequestOutcome
+import com.example.auth.EmailOtpVerifyOutcome
 import com.example.calling.CallSignal
 import com.example.calling.CallSignalingTransport
 import com.example.calling.StunOnlyIceServerProvider
@@ -27,7 +27,7 @@ import com.example.model.ActiveCallState
 import com.example.model.AppLockConfig
 import com.example.model.AppLockMode
 import com.example.model.ApprovalStatus
-import com.example.model.ApprovedNumberRecord
+import com.example.model.ApprovedEmailRecord
 import com.example.model.AttachmentMeta
 import com.example.model.AuthStep
 import com.example.model.CallRecord
@@ -37,7 +37,6 @@ import com.example.model.IncomingCallOffer
 import com.example.model.ChatMessage
 import com.example.model.ConversationSummary
 import com.example.model.ConversationType
-import com.example.model.CountryCode
 import com.example.model.CryptoIdentity
 import com.example.model.DeviceSession
 import com.example.model.FriendContact
@@ -48,7 +47,6 @@ import com.example.model.ManagedAccountRecord
 import com.example.model.MessageType
 import com.example.model.ReceiptStatus
 import com.example.model.SecurityEventRecord
-import com.example.model.SupportedCountryCodes
 import com.example.model.UserProfile
 import com.example.model.UserRole
 import kotlinx.coroutines.Job
@@ -58,6 +56,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.security.PrivateKey
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -72,16 +71,15 @@ data class SamUiState(
     val isAuthenticated: Boolean = false,
     val isAppLocked: Boolean = false,
     val authStep: AuthStep = AuthStep.WELCOME,
-    val selectedCountry: CountryCode = SupportedCountryCodes.first(), // Bangladesh +880
-    val phoneInput: String = "",
+    val emailInput: String = "",
     val otpInput: String = "",
     val otpCooldownSeconds: Int = 0,
+    val otpIssuedAtEpochMs: Long? = null,
     val inviteCodeInput: String = "",
     val usernameInput: String = "",
     val displayNameInput: String = "",
     val avatarUriInput: String? = null,
-    val devPhoneOtpMode: Boolean = false,
-    val smsUnavailableReason: String? = null,
+    val emailAuthUnavailableReason: String? = null,
     val authLoading: Boolean = false,
     val authError: String? = null,
     val lockError: String? = null,
@@ -109,7 +107,7 @@ data class SamUiState(
     val incomingCall: IncomingCallOffer? = null,
     val devices: List<DeviceSession> = emptyList(),
     val invitations: List<InvitationRecord> = emptyList(),
-    val approvedNumbers: List<ApprovedNumberRecord> = emptyList(),
+    val approvedEmails: List<ApprovedEmailRecord> = emptyList(),
     val managedAccounts: List<ManagedAccountRecord> = emptyList(),
     val securityEvents: List<SecurityEventRecord> = emptyList(),
     val toastMessage: String? = null
@@ -119,7 +117,7 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
 
     private val prefsRepo = AppPreferencesRepository(application.applicationContext)
     private val supabaseClient = SupabaseClient()
-    private val phoneOtpAuthService = PhoneOtpAuthService(supabaseClient, SupabaseConfig.isDevelopmentBuild)
+    private val emailOtpAuthService = EmailOtpAuthService(supabaseClient)
     private val iceServerProvider = StunOnlyIceServerProvider()
     private val signaling: CallSignalingTransport = SupabaseRealtimeSignaling()
     val webRtcEngine = WebRtcCallEngine(application.applicationContext, iceServerProvider)
@@ -331,39 +329,15 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setAuthStep(step: AuthStep) {
-        _uiState.update { it.copy(authStep = step, authError = null, smsUnavailableReason = null) }
+        _uiState.update { it.copy(authStep = step, authError = null, emailAuthUnavailableReason = null) }
     }
 
-    fun setDevPhoneOtpMode(enabled: Boolean) {
-        if (enabled && !SupabaseConfig.isDevelopmentBuild) {
-            _uiState.update {
-                it.copy(
-                    devPhoneOtpMode = false,
-                    authError = "Development OTP mode is strictly disabled in production builds."
-                )
-            }
-            return
-        }
+    fun updateEmailInput(value: String) {
         _uiState.update {
             it.copy(
-                devPhoneOtpMode = enabled,
+                emailInput = value.trim().take(254),
                 authError = null,
-                smsUnavailableReason = null,
-                otpInput = ""
-            )
-        }
-    }
-
-    fun selectCountry(country: CountryCode) {
-        _uiState.update { it.copy(selectedCountry = country) }
-    }
-
-    fun updatePhoneInput(value: String) {
-        _uiState.update {
-            it.copy(
-                phoneInput = value.filter { ch -> ch.isDigit() },
-                authError = null,
-                smsUnavailableReason = null
+                emailAuthUnavailableReason = null
             )
         }
     }
@@ -389,60 +363,40 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(avatarUriInput = uri) }
     }
 
-    private fun formattedPhoneE164(): String {
-        val state = _uiState.value
-        val digits = state.phoneInput.trimStart('0')
-        return "${state.selectedCountry.dialCode}$digits"
-    }
-
     fun requestOtp() {
         val state = _uiState.value
-        val digits = state.phoneInput
-        if (digits.length < 6 || digits.length > 14) {
-            _uiState.update { it.copy(authError = "Enter a valid phone number (6–14 digits).") }
-            return
-        }
-        val usingDevMode = state.devPhoneOtpMode && SupabaseConfig.isDevelopmentBuild
-        if (!usingDevMode && state.otpCooldownSeconds > 0) {
-            _uiState.update { it.copy(authError = "Please wait before requesting another SMS OTP.") }
-            return
-        }
-        val phoneE164 = formattedPhoneE164()
         viewModelScope.launch {
-            _uiState.update { it.copy(authLoading = true, authError = null, smsUnavailableReason = null) }
-            when (val outcome = phoneOtpAuthService.requestOtp(phoneE164, useDevMode = state.devPhoneOtpMode)) {
-                is OtpRequestOutcome.ProductionSmsSent -> {
+            _uiState.update { it.copy(authLoading = true, authError = null, emailAuthUnavailableReason = null) }
+            when (
+                val outcome = emailOtpAuthService.requestOtp(
+                    rawEmail = state.emailInput,
+                    cooldownRemainingSeconds = state.otpCooldownSeconds
+                )
+            ) {
+                is EmailOtpRequestOutcome.Sent -> {
                     startOtpCooldown()
                     _uiState.update {
                         it.copy(
                             authLoading = false,
-                            authStep = AuthStep.OTP_VERIFY,
-                            smsUnavailableReason = null,
-                            toastMessage = "SMS OTP sent to ${outcome.phoneE164} via Supabase Auth."
-                        )
-                    }
-                }
-                is OtpRequestOutcome.DevModeReady -> {
-                    _uiState.update {
-                        it.copy(
-                            authLoading = false,
-                            authStep = AuthStep.OTP_VERIFY,
-                            smsUnavailableReason = null,
+                            emailInput = outcome.email,
+                            otpIssuedAtEpochMs = outcome.issuedAtEpochMs,
                             otpInput = "",
-                            toastMessage = "Dev Mode active (no SMS sent). Enter code ${outcome.documentedTestCode}."
+                            authStep = AuthStep.OTP_VERIFY,
+                            emailAuthUnavailableReason = null,
+                            toastMessage = "Verification code sent to ${outcome.email}."
                         )
                     }
                 }
-                is OtpRequestOutcome.SmsUnavailable -> {
+                is EmailOtpRequestOutcome.Unavailable -> {
                     _uiState.update {
                         it.copy(
                             authLoading = false,
-                            smsUnavailableReason = outcome.explanation,
+                            emailAuthUnavailableReason = outcome.explanation,
                             authError = null
                         )
                     }
                 }
-                is OtpRequestOutcome.ValidationError -> {
+                is EmailOtpRequestOutcome.ValidationError -> {
                     _uiState.update {
                         it.copy(authLoading = false, authError = outcome.message)
                     }
@@ -453,27 +407,32 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
 
     fun verifyOtp() {
         val state = _uiState.value
-        val phoneE164 = formattedPhoneE164()
         viewModelScope.launch {
             _uiState.update { it.copy(authLoading = true, authError = null) }
-            when (val outcome = phoneOtpAuthService.verifyOtp(phoneE164, state.otpInput, state.devPhoneOtpMode)) {
-                is OtpVerifyOutcome.ProductionVerified -> {
+            when (
+                val outcome = emailOtpAuthService.verifyOtp(
+                    rawEmail = state.emailInput,
+                    otpCode = state.otpInput,
+                    issuedAtEpochMs = state.otpIssuedAtEpochMs
+                )
+            ) {
+                is EmailOtpVerifyOutcome.Verified -> {
                     activeSession = outcome.session
-                    _uiState.update {
-                        it.copy(authLoading = false, authStep = AuthStep.INVITE_OR_APPROVAL)
-                    }
-                }
-                is OtpVerifyOutcome.DevVerified -> {
-                    activeSession = null
                     _uiState.update {
                         it.copy(
                             authLoading = false,
-                            authStep = AuthStep.INVITE_OR_APPROVAL,
-                            toastMessage = "Dev Mode test code verified locally (no SMS used)."
+                            emailInput = outcome.session.email,
+                            authStep = AuthStep.INVITE_OR_APPROVAL
                         )
                     }
                 }
-                is OtpVerifyOutcome.Error -> {
+                is EmailOtpVerifyOutcome.InvalidCode -> {
+                    _uiState.update { it.copy(authLoading = false, authError = outcome.message) }
+                }
+                is EmailOtpVerifyOutcome.Expired -> {
+                    _uiState.update { it.copy(authLoading = false, authError = outcome.message) }
+                }
+                is EmailOtpVerifyOutcome.Error -> {
                     _uiState.update { it.copy(authLoading = false, authError = outcome.message) }
                 }
             }
@@ -482,27 +441,22 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
 
     fun verifyInvitation() {
         val state = _uiState.value
-        val phoneE164 = activeSession?.phone ?: formattedPhoneE164()
-        val approvedPhones = state.approvedNumbers.filter { it.isActive }.map { it.phoneE164 }.toSet()
-        val activeInvites = state.invitations.filter { it.status == "active" }.map { it.codePreview }.toSet()
-
         viewModelScope.launch {
             _uiState.update { it.copy(authLoading = true, authError = null) }
-            val outcome = phoneOtpAuthService.verifyInvitation(
-                session = activeSession,
-                inviteCode = state.inviteCodeInput,
-                phoneE164 = phoneE164,
-                useDevMode = state.devPhoneOtpMode,
-                localApprovedPhones = approvedPhones,
-                localActiveInvites = activeInvites
-            )
-            when (outcome) {
-                is InviteVerifyOutcome.Approved -> {
+            when (val outcome = emailOtpAuthService.verifyInvitation(activeSession, state.inviteCodeInput)) {
+                is EmailInviteOutcome.Approved -> {
                     _uiState.update {
-                        it.copy(authLoading = false, authStep = AuthStep.PROFILE_SETUP)
+                        it.copy(
+                            authLoading = false,
+                            authStep = AuthStep.PROFILE_SETUP,
+                            toastMessage = "Membership verified (${outcome.method})."
+                        )
                     }
                 }
-                is InviteVerifyOutcome.Error -> {
+                is EmailInviteOutcome.Denied -> {
+                    _uiState.update { it.copy(authLoading = false, authError = outcome.message) }
+                }
+                is EmailInviteOutcome.Error -> {
                     _uiState.update { it.copy(authLoading = false, authError = outcome.message) }
                 }
             }
@@ -523,45 +477,56 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { it.copy(authError = "Display name is required.") }
             return
         }
+        val session = activeSession
+        if (session == null || !SupabaseConfig.isSupabaseConfigured) {
+            _uiState.update {
+                it.copy(authError = "Authenticated Supabase session is required to complete registration.")
+            }
+            return
+        }
+
         viewModelScope.launch {
             _uiState.update { it.copy(authLoading = true, authStep = AuthStep.KEY_GENERATION, authError = null) }
             val (identity, privKey) = prefsRepo.getOrCreateDeviceCryptoIdentity()
             privateIdentityKey = privKey
 
-            val session = activeSession
-            if (session != null && SupabaseConfig.isSupabaseConfigured) {
-                val uploadRes = supabaseClient.upsertProfileAndIdentityKey(
-                    accessToken = session.accessToken,
-                    userId = session.userId,
-                    username = username,
-                    displayName = displayName,
-                    phoneE164 = session.phone,
-                    publicKeyB64 = identity.publicKeyB64,
-                    fingerprint = identity.fingerprint,
-                    deviceName = "${Build.MANUFACTURER} ${Build.MODEL}"
-                )
-                if (uploadRes is ApiResult.Failure) {
-                    _uiState.update { it.copy(authLoading = false, authError = uploadRes.message) }
-                    return@launch
-                }
-            }
-
-            val profile = UserProfile(
-                id = session?.userId ?: UUID.randomUUID().toString(),
+            val uploadRes = supabaseClient.upsertProfileAndIdentityKey(
+                accessToken = session.accessToken,
+                userId = session.userId,
                 username = username,
                 displayName = displayName,
-                phoneE164 = session?.phone ?: formattedPhoneE164(),
+                email = session.email,
+                publicKeyB64 = identity.publicKeyB64,
+                fingerprint = identity.fingerprint,
+                deviceName = "${Build.MANUFACTURER} ${Build.MODEL}"
+            )
+            if (uploadRes is ApiResult.Failure) {
+                _uiState.update {
+                    it.copy(
+                        authLoading = false,
+                        authStep = AuthStep.PROFILE_SETUP,
+                        authError = uploadRes.message
+                    )
+                }
+                return@launch
+            }
+            val serverProfile = (uploadRes as ApiResult.Success).data
+            val profile = UserProfile(
+                id = session.userId,
+                username = username,
+                displayName = displayName,
+                email = session.email,
                 avatarUri = state.avatarUriInput,
                 approvalStatus = ApprovalStatus.APPROVED,
-                role = UserRole.ADMIN
+                role = if (serverProfile.role == "admin") UserRole.ADMIN else UserRole.MEMBER
             )
-            seedInitialSandboxOrEmptyWorkspace(profile, identity, isDevMode = session == null)
+            seedInitialSandboxOrEmptyWorkspace(profile, identity, isDevMode = false)
         }
     }
 
     /**
-     * Clearly separated Development Test Mode for evaluating UI, Android Keystore E2EE,
-     * App Lock, and Admin tools locally when Supabase/SMS/TURN credentials are not yet configured.
+     * Development-build-only local sandbox for evaluating UI, Android Keystore E2EE,
+     * App Lock, and Admin tools offline. Strictly compiled out / disabled in release builds.
      */
     fun enterDevTestMode(asAdmin: Boolean = true) {
         if (!SupabaseConfig.isDevelopmentBuild) {
@@ -578,7 +543,7 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
                 id = "dev-local-self",
                 username = if (asAdmin) "sam_founder" else "trusted_member",
                 displayName = if (asAdmin) "S.A.M Admin (Dev)" else "Trusted Member (Dev)",
-                phoneE164 = "+8801700000000",
+                email = if (asAdmin) "admin@samchat.local" else "member@samchat.local",
                 bio = "Dev Test Mode • Local ECDH-P256 Keystore",
                 approvalStatus = ApprovalStatus.APPROVED,
                 role = if (asAdmin) UserRole.ADMIN else UserRole.MEMBER
@@ -814,20 +779,20 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
                 id = "inv-1",
                 codePreview = "SAM-880X-9K2M",
                 codeHashShort = SamCryptoEngine.sha256Hex("SAM-880X-9K2M").take(12),
-                targetPhoneE164 = "+8801812345678",
+                targetEmail = "arif@samchat.org",
                 expiresLabel = "Expires in 48h",
                 status = "active"
             )
         )
 
         val approved = listOf(
-            ApprovedNumberRecord("ap-1", "+8801711000111", "Bangladesh Ops Lead", true),
-            ApprovedNumberRecord("ap-2", "+8801812345678", "Dhaka Engineering", true)
+            ApprovedEmailRecord("ap-1", "ops-lead@samchat.org", "Operations Lead", true),
+            ApprovedEmailRecord("ap-2", "eng@samchat.org", "Engineering Circle", true)
         )
 
         val accounts = listOf(
-            ManagedAccountRecord("acc-1", "arif_dhaka", "Arif Rahman", "+880 •••• 111", ApprovalStatus.APPROVED, UserRole.MEMBER),
-            ManagedAccountRecord("acc-2", "zara_new", "Zara Hossain", "+880 •••• 492", ApprovalStatus.PENDING, UserRole.MEMBER)
+            ManagedAccountRecord("acc-1", "arif_dhaka", "Arif Rahman", "a***@samchat.org", ApprovalStatus.APPROVED, UserRole.MEMBER),
+            ManagedAccountRecord("acc-2", "zara_new", "Zara Hossain", "z***@samchat.org", ApprovalStatus.PENDING, UserRole.MEMBER)
         )
 
         val events = listOf(
@@ -853,7 +818,7 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
                 callHistory = calls,
                 devices = devices,
                 invitations = invites,
-                approvedNumbers = approved,
+                approvedEmails = approved,
                 managedAccounts = accounts,
                 securityEvents = events
             )
@@ -1604,6 +1569,32 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateAccountApproval(accountId: String, status: ApprovalStatus) {
+        if (_uiState.value.currentUser?.role != UserRole.ADMIN) {
+            _uiState.update { it.copy(toastMessage = "Administrator role required.") }
+            return
+        }
+        val session = activeSession
+        if (session != null && SupabaseConfig.isSupabaseConfigured) {
+            viewModelScope.launch {
+                val payload = JSONObject().apply {
+                    put("action", "update_approval_status")
+                    put("targetUserId", accountId)
+                    put("status", status.name.lowercase())
+                }
+                when (val res = supabaseClient.callAdminInvitesEndpoint(session.accessToken, payload)) {
+                    is ApiResult.Failure -> {
+                        _uiState.update { it.copy(toastMessage = res.message) }
+                        return@launch
+                    }
+                    is ApiResult.Success -> applyLocalAccountApprovalUpdate(accountId, status)
+                }
+            }
+        } else {
+            applyLocalAccountApprovalUpdate(accountId, status)
+        }
+    }
+
+    private fun applyLocalAccountApprovalUpdate(accountId: String, status: ApprovalStatus) {
         _uiState.update { cur ->
             cur.copy(
                 managedAccounts = cur.managedAccounts.map {
@@ -1622,16 +1613,56 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun generateInvitationCode(targetPhone: String) {
+    fun generateInvitationCode(targetEmail: String) {
+        if (_uiState.value.currentUser?.role != UserRole.ADMIN) {
+            _uiState.update { it.copy(toastMessage = "Administrator role required.") }
+            return
+        }
+        val normalizedTarget = EmailOtpAuthService.normalizeEmail(targetEmail)
+        if (normalizedTarget.isNotEmpty() && !EmailOtpAuthService.isValidEmail(normalizedTarget)) {
+            _uiState.update { it.copy(toastMessage = "Enter a valid target email address or leave blank.") }
+            return
+        }
+        val session = activeSession
+        if (session != null && SupabaseConfig.isSupabaseConfigured) {
+            viewModelScope.launch {
+                val payload = JSONObject().apply {
+                    put("action", "create_invite")
+                    if (normalizedTarget.isNotEmpty()) put("targetEmail", normalizedTarget)
+                }
+                when (val res = supabaseClient.callAdminInvitesEndpoint(session.accessToken, payload)) {
+                    is ApiResult.Success -> {
+                        val code = res.data.optString("inviteCode")
+                        val invObj = res.data.getJSONObject("invitation")
+                        val record = InvitationRecord(
+                            id = invObj.getString("id"),
+                            codePreview = code,
+                            codeHashShort = SamCryptoEngine.sha256Hex(code).take(12),
+                            targetEmail = invObj.optString("target_email").takeIf { it.isNotBlank() && it != "null" },
+                            expiresLabel = "Expires in 72h",
+                            status = invObj.optString("status", "active")
+                        )
+                        recordGeneratedInvite(record, code)
+                    }
+                    is ApiResult.Failure -> _uiState.update { it.copy(toastMessage = res.message) }
+                }
+            }
+            return
+        }
+
         val code = "SAM-${UUID.randomUUID().toString().take(4).uppercase()}-${UUID.randomUUID().toString().take(4).uppercase()}"
         val record = InvitationRecord(
             id = UUID.randomUUID().toString(),
             codePreview = code,
             codeHashShort = SamCryptoEngine.sha256Hex(code).take(12),
-            targetPhoneE164 = targetPhone.ifBlank { null },
+            targetEmail = normalizedTarget.ifBlank { null },
             expiresLabel = "Expires in 72h",
             status = "active"
         )
+        recordGeneratedInvite(record, code)
+    }
+
+    private fun recordGeneratedInvite(record: InvitationRecord, code: String) {
         _uiState.update { cur ->
             cur.copy(
                 invitations = listOf(record) + cur.invitations,
@@ -1649,6 +1680,28 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun revokeInvitation(inviteId: String) {
+        if (_uiState.value.currentUser?.role != UserRole.ADMIN) {
+            _uiState.update { it.copy(toastMessage = "Administrator role required.") }
+            return
+        }
+        val session = activeSession
+        if (session != null && SupabaseConfig.isSupabaseConfigured) {
+            viewModelScope.launch {
+                val payload = JSONObject().apply {
+                    put("action", "revoke_invite")
+                    put("invitationId", inviteId)
+                }
+                when (val res = supabaseClient.callAdminInvitesEndpoint(session.accessToken, payload)) {
+                    is ApiResult.Success -> applyLocalInviteRevoke(inviteId)
+                    is ApiResult.Failure -> _uiState.update { it.copy(toastMessage = res.message) }
+                }
+            }
+        } else {
+            applyLocalInviteRevoke(inviteId)
+        }
+    }
+
+    private fun applyLocalInviteRevoke(inviteId: String) {
         _uiState.update { cur ->
             cur.copy(
                 invitations = cur.invitations.map {
@@ -1659,22 +1712,54 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun addApprovedNumber(phoneE164: String, note: String) {
-        val clean = phoneE164.trim()
-        if (!clean.startsWith("+") || clean.length < 8) {
-            _uiState.update { it.copy(toastMessage = "Enter E.164 format (e.g., +8801712345678)") }
+    fun addApprovedEmail(email: String, note: String) {
+        if (_uiState.value.currentUser?.role != UserRole.ADMIN) {
+            _uiState.update { it.copy(toastMessage = "Administrator role required.") }
             return
         }
-        val entry = ApprovedNumberRecord(
+        val clean = EmailOtpAuthService.normalizeEmail(email)
+        if (!EmailOtpAuthService.isValidEmail(clean)) {
+            _uiState.update { it.copy(toastMessage = "Enter a valid email address (e.g., member@domain.com)") }
+            return
+        }
+        val session = activeSession
+        if (session != null && SupabaseConfig.isSupabaseConfigured) {
+            viewModelScope.launch {
+                val payload = JSONObject().apply {
+                    put("action", "add_approved_email")
+                    put("email", clean)
+                    put("note", note.trim())
+                }
+                when (val res = supabaseClient.callAdminInvitesEndpoint(session.accessToken, payload)) {
+                    is ApiResult.Success -> {
+                        val row = res.data.getJSONObject("approvedEmail")
+                        val entry = ApprovedEmailRecord(
+                            id = row.getString("id"),
+                            email = row.getString("email"),
+                            note = row.optString("note", note.ifBlank { "Approved member" }),
+                            isActive = row.optBoolean("is_active", true)
+                        )
+                        applyLocalApprovedEmail(entry)
+                    }
+                    is ApiResult.Failure -> _uiState.update { it.copy(toastMessage = res.message) }
+                }
+            }
+            return
+        }
+        val entry = ApprovedEmailRecord(
             id = UUID.randomUUID().toString(),
-            phoneE164 = clean,
+            email = clean,
             note = note.ifBlank { "Approved member" },
             isActive = true
         )
+        applyLocalApprovedEmail(entry)
+    }
+
+    private fun applyLocalApprovedEmail(entry: ApprovedEmailRecord) {
         _uiState.update { cur ->
             cur.copy(
-                approvedNumbers = listOf(entry) + cur.approvedNumbers,
-                toastMessage = "Approved number added: $clean"
+                approvedEmails = listOf(entry) + cur.approvedEmails.filterNot { it.email == entry.email },
+                toastMessage = "Approved email added: ${entry.email}"
             )
         }
     }

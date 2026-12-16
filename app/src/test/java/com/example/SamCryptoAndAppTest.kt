@@ -1,10 +1,11 @@
 package com.example
 
-import com.example.auth.InviteVerifyOutcome
-import com.example.auth.OtpRequestOutcome
-import com.example.auth.OtpVerifyOutcome
-import com.example.auth.PhoneOtpAuthService
-import com.example.auth.PhoneOtpBackend
+import com.example.auth.EmailInviteOutcome
+import com.example.auth.EmailOtpAuthService
+import com.example.auth.EmailOtpBackend
+import com.example.auth.EmailOtpRequestOutcome
+import com.example.auth.EmailOtpVerifyOutcome
+import com.example.auth.InviteServerDecision
 import com.example.calling.CallSignal
 import com.example.calling.StunOnlyIceServerProvider
 import com.example.calling.SupabaseRealtimeSignaling
@@ -26,34 +27,45 @@ import javax.crypto.AEADBadTagException
 
 class SamCryptoAndAppTest {
 
-    private class FakePhoneOtpBackend(
-        override val isConfigured: Boolean,
+    private class FakeEmailOtpBackend(
+        override val isConfigured: Boolean = true,
         var requestResult: ApiResult<Unit> = ApiResult.Success(Unit),
         var verifyResult: ApiResult<SupabaseAuthSession> = ApiResult.Success(
-            SupabaseAuthSession("jwt-access", "jwt-refresh", "user-prod-1", "+8801712345678")
+            SupabaseAuthSession("jwt-access-1", "jwt-refresh-1", "user-prod-1", "member@samchat.org")
         ),
-        var inviteResult: ApiResult<Boolean> = ApiResult.Success(true)
-    ) : PhoneOtpBackend {
-        var requestOtpCalls = 0
-        var verifyOtpCalls = 0
-        var verifyInviteCalls = 0
+        var inviteResult: ApiResult<InviteServerDecision> = ApiResult.Success(
+            InviteServerDecision(approved = true, method = "invitation")
+        )
+    ) : EmailOtpBackend {
+        var lastRequestedEmail: String? = null
+        var lastVerifiedEmail: String? = null
+        var lastVerifiedOtp: String? = null
+        var lastInviteToken: String? = null
+        var lastInviteCode: String? = null
+        var requestCalls = 0
+        var verifyCalls = 0
+        var inviteCalls = 0
 
-        override suspend fun requestPhoneOtp(phoneE164: String): ApiResult<Unit> {
-            requestOtpCalls++
+        override suspend fun requestEmailOtp(email: String): ApiResult<Unit> {
+            requestCalls++
+            lastRequestedEmail = email
             return requestResult
         }
 
-        override suspend fun verifyPhoneOtp(phoneE164: String, otpCode: String): ApiResult<SupabaseAuthSession> {
-            verifyOtpCalls++
+        override suspend fun verifyEmailOtp(email: String, otpCode: String): ApiResult<SupabaseAuthSession> {
+            verifyCalls++
+            lastVerifiedEmail = email
+            lastVerifiedOtp = otpCode
             return verifyResult
         }
 
         override suspend fun verifyInviteOrAllowlist(
             accessToken: String,
-            inviteCode: String?,
-            phoneE164: String
-        ): ApiResult<Boolean> {
-            verifyInviteCalls++
+            inviteCode: String?
+        ): ApiResult<InviteServerDecision> {
+            inviteCalls++
+            lastInviteToken = accessToken
+            lastInviteCode = inviteCode
             return inviteResult
         }
     }
@@ -64,7 +76,7 @@ class SamCryptoAndAppTest {
         val bob = SamCryptoEngine.generateEcIdentityKeyPair()
         val bobPubB64 = SamCryptoEngine.encodePublicKey(bob.public)
 
-        val secretMessage = "Dhaka +880 meeting confirmed at 19:30."
+        val secretMessage = "Private E2EE channel confirmed."
         val envelope = SamCryptoEngine.encryptMessage(secretMessage, bobPubB64)
 
         assertNotEquals(secretMessage, envelope.ciphertextB64)
@@ -177,107 +189,112 @@ class SamCryptoAndAppTest {
     }
 
     @Test
-    fun developmentModePhoneAuth_verifiesDocumentedCodeLocallyWithoutCallingSupabaseSms() = runTest {
-        val backend = FakePhoneOtpBackend(isConfigured = false)
-        val service = PhoneOtpAuthService(backend = backend, isDevelopmentBuild = true)
+    fun emailOtpRequest_validatesEmailRespectsCooldownAndNormalizes() = runTest {
+        val backend = FakeEmailOtpBackend(isConfigured = true)
+        var now = 1_000_000L
+        val service = EmailOtpAuthService(backend = backend, clockMs = { now })
 
-        val req = service.requestOtp("+8801712345678", useDevMode = true)
-        assertTrue(req is OtpRequestOutcome.DevModeReady)
-        assertEquals(PhoneOtpAuthService.DEV_TEST_OTP_CODE, (req as OtpRequestOutcome.DevModeReady).documentedTestCode)
-        assertEquals(0, backend.requestOtpCalls)
+        val badEmail = service.requestOtp("not-an-email", cooldownRemainingSeconds = 0)
+        assertTrue(badEmail is EmailOtpRequestOutcome.ValidationError)
+        assertEquals(0, backend.requestCalls)
 
-        val wrongOtp = service.verifyOtp("+8801712345678", "999999", useDevMode = true)
-        assertTrue(wrongOtp is OtpVerifyOutcome.Error)
-        assertEquals(0, backend.verifyOtpCalls)
+        val cooldownBlocked = service.requestOtp("Member@SamChat.org", cooldownRemainingSeconds = 42)
+        assertTrue(cooldownBlocked is EmailOtpRequestOutcome.ValidationError)
+        assertEquals(0, backend.requestCalls)
 
-        val rightOtp = service.verifyOtp("+8801712345678", PhoneOtpAuthService.DEV_TEST_OTP_CODE, useDevMode = true)
-        assertTrue(rightOtp is OtpVerifyOutcome.DevVerified)
-        assertEquals(0, backend.verifyOtpCalls)
+        val sent = service.requestOtp("  Member@SamChat.org ", cooldownRemainingSeconds = 0)
+        assertTrue(sent is EmailOtpRequestOutcome.Sent)
+        assertEquals("member@samchat.org", (sent as EmailOtpRequestOutcome.Sent).email)
+        assertEquals("member@samchat.org", backend.lastRequestedEmail)
+        assertEquals(1, backend.requestCalls)
 
-        val wrongInvite = service.verifyInvitation(
-            session = null,
-            inviteCode = "BAD-CODE",
-            phoneE164 = "+8801712345678",
-            useDevMode = true
-        )
-        assertTrue(wrongInvite is InviteVerifyOutcome.Error)
-
-        val validInvite = service.verifyInvitation(
-            session = null,
-            inviteCode = PhoneOtpAuthService.DEV_TEST_INVITE_CODE,
-            phoneE164 = "+8801712345678",
-            useDevMode = true
-        )
-        assertTrue(validInvite is InviteVerifyOutcome.Approved)
-        assertEquals(0, backend.verifyInviteCalls)
+        val unconfigured = EmailOtpAuthService(backend = FakeEmailOtpBackend(isConfigured = false))
+            .requestOtp("member@samchat.org")
+        assertTrue(unconfigured is EmailOtpRequestOutcome.Unavailable)
     }
 
     @Test
-    fun productionBuild_strictlyBlocksDevModeBypassAndUsesRealSupabaseOtp() = runTest {
-        val backend = FakePhoneOtpBackend(isConfigured = true)
-        val prodService = PhoneOtpAuthService(backend = backend, isDevelopmentBuild = false)
-
-        // Attempting to enable dev mode in a production build must fail across every step
-        val bypassReq = prodService.requestOtp("+8801712345678", useDevMode = true)
-        assertTrue(bypassReq is OtpRequestOutcome.ValidationError)
-        assertEquals(0, backend.requestOtpCalls)
-
-        val bypassVerify = prodService.verifyOtp("+8801712345678", PhoneOtpAuthService.DEV_TEST_OTP_CODE, useDevMode = true)
-        assertTrue(bypassVerify is OtpVerifyOutcome.Error)
-        assertEquals(0, backend.verifyOtpCalls)
-
-        val bypassInvite = prodService.verifyInvitation(
-            session = null,
-            inviteCode = PhoneOtpAuthService.DEV_TEST_INVITE_CODE,
-            phoneE164 = "+8801712345678",
-            useDevMode = true
+    fun emailOtpVerify_handlesCorrectIncorrectAndExpiredCodes() = runTest {
+        var now = 1_000_000L
+        val backend = FakeEmailOtpBackend(isConfigured = true)
+        val service = EmailOtpAuthService(
+            backend = backend,
+            clockMs = { now },
+            otpExpiryWindowMs = 600_000L
         )
-        assertTrue(bypassInvite is InviteVerifyOutcome.Error)
 
-        // Real production path with configured Supabase & SMS provider succeeds
-        val smsReq = prodService.requestOtp("+8801712345678", useDevMode = false)
-        assertTrue(smsReq is OtpRequestOutcome.ProductionSmsSent)
-        assertEquals(1, backend.requestOtpCalls)
+        // Malformed short code rejected before network call
+        val shortCode = service.verifyOtp("member@samchat.org", "123", issuedAtEpochMs = now)
+        assertTrue(shortCode is EmailOtpVerifyOutcome.InvalidCode)
+        assertEquals(0, backend.verifyCalls)
 
-        val smsVerify = prodService.verifyOtp("+8801712345678", "654321", useDevMode = false)
-        assertTrue(smsVerify is OtpVerifyOutcome.ProductionVerified)
-        val session = (smsVerify as OtpVerifyOutcome.ProductionVerified).session
-        assertEquals(1, backend.verifyOtpCalls)
+        // Valid 6-digit OTP returns authenticated session with email
+        val verified = service.verifyOtp("Member@SamChat.org", "492817", issuedAtEpochMs = now)
+        assertTrue(verified is EmailOtpVerifyOutcome.Verified)
+        val session = (verified as EmailOtpVerifyOutcome.Verified).session
+        assertEquals("member@samchat.org", session.email)
+        assertEquals("492817", backend.lastVerifiedOtp)
 
-        val inviteCheck = prodService.verifyInvitation(
-            session = session,
-            inviteCode = "SAM-PROD-9001",
-            phoneE164 = "+8801712345678",
-            useDevMode = false
-        )
-        assertTrue(inviteCheck is InviteVerifyOutcome.Approved)
-        assertEquals(1, backend.verifyInviteCalls)
+        // Server rejects wrong OTP
+        backend.verifyResult = ApiResult.Failure("Token has expired or is invalid", 403)
+        backend.verifyResult = ApiResult.Failure("Invalid otp token", 400)
+        val wrongOtp = service.verifyOtp("member@samchat.org", "111111", issuedAtEpochMs = now)
+        assertTrue(wrongOtp is EmailOtpVerifyOutcome.InvalidCode)
+
+        // Server rejects expired OTP
+        backend.verifyResult = ApiResult.Failure("otp_expired: Token has expired", 403)
+        val serverExpired = service.verifyOtp("member@samchat.org", "492817", issuedAtEpochMs = now)
+        assertTrue(serverExpired is EmailOtpVerifyOutcome.Expired)
+
+        // Local expiry window also rejects stale OTP before calling backend
+        val callsBeforeLocalExpiry = backend.verifyCalls
+        now += 600_001L
+        val locallyExpired = service.verifyOtp("member@samchat.org", "492817", issuedAtEpochMs = 1_000_000L)
+        assertTrue(locallyExpired is EmailOtpVerifyOutcome.Expired)
+        assertEquals(callsBeforeLocalExpiry, backend.verifyCalls)
     }
 
     @Test
-    fun productionSmsUnavailable_explainsFailureWithoutPretendingSmsWasSent() = runTest {
-        // Case 1: Supabase credentials not configured
-        val unconfiguredService = PhoneOtpAuthService(
-            backend = FakePhoneOtpBackend(isConfigured = false),
-            isDevelopmentBuild = false
-        )
-        val unconfiguredOutcome = unconfiguredService.requestOtp("+8801712345678", useDevMode = false)
-        assertTrue(unconfiguredOutcome is OtpRequestOutcome.SmsUnavailable)
-        val unconfiguredMsg = (unconfiguredOutcome as OtpRequestOutcome.SmsUnavailable).explanation
-        assertTrue(unconfiguredMsg.contains("No SMS was sent"))
-        assertFalse(unconfiguredOutcome.canOfferDevMode)
+    fun invitationVerification_enforcesServerAuthorizationReuseAndTargetEmail() = runTest {
+        val backend = FakeEmailOtpBackend(isConfigured = true)
+        val service = EmailOtpAuthService(backend = backend)
 
-        // Case 2: Supabase configured, but no paid SMS provider active on Supabase Auth
-        val noSmsProviderBackend = FakePhoneOtpBackend(
-            isConfigured = true,
-            requestResult = ApiResult.Failure("Error sending confirmation otp to provider: sms_send_failed", 422)
-        )
-        val devBuildService = PhoneOtpAuthService(backend = noSmsProviderBackend, isDevelopmentBuild = true)
-        val providerFailureOutcome = devBuildService.requestOtp("+8801712345678", useDevMode = false)
-        assertTrue(providerFailureOutcome is OtpRequestOutcome.SmsUnavailable)
-        val providerMsg = (providerFailureOutcome as OtpRequestOutcome.SmsUnavailable).explanation
-        assertTrue(providerMsg.contains("SMS provider", ignoreCase = true))
-        assertTrue(providerMsg.contains("No SMS was sent"))
-        assertTrue(providerFailureOutcome.canOfferDevMode)
+        // Unauthenticated caller cannot verify invitation
+        val noSession = service.verifyInvitation(session = null, inviteCode = "SAM-1234-5678")
+        assertTrue(noSession is EmailInviteOutcome.Error)
+        assertEquals(0, backend.inviteCalls)
+
+        val session = SupabaseAuthSession("jwt-user-1", "refresh-1", "uid-1", "member@samchat.org")
+
+        // Approved invitation passes accessToken & inviteCode only (no client email)
+        backend.inviteResult = ApiResult.Success(InviteServerDecision(approved = true, method = "invitation"))
+        val approved = service.verifyInvitation(session, "SAM-ABCD-EF12")
+        assertTrue(approved is EmailInviteOutcome.Approved)
+        assertEquals("jwt-user-1", backend.lastInviteToken)
+        assertEquals("SAM-ABCD-EF12", backend.lastInviteCode)
+
+        // Invalid invitation denied
+        backend.inviteResult = ApiResult.Success(InviteServerDecision(approved = false, reason = "invalid_or_expired_invite"))
+        val invalid = service.verifyInvitation(session, "SAM-FAKE-0000")
+        assertTrue(invalid is EmailInviteOutcome.Denied)
+        assertEquals("invalid_or_expired_invite", (invalid as EmailInviteOutcome.Denied).reasonCode)
+
+        // Reused invitation denied
+        backend.inviteResult = ApiResult.Success(InviteServerDecision(approved = false, reason = "invitation_already_used"))
+        val reused = service.verifyInvitation(session, "SAM-ABCD-EF12")
+        assertTrue(reused is EmailInviteOutcome.Denied)
+        assertEquals("invitation_already_used", (reused as EmailInviteOutcome.Denied).reasonCode)
+
+        // Target email mismatch denied
+        backend.inviteResult = ApiResult.Success(InviteServerDecision(approved = false, reason = "invitation_email_mismatch"))
+        val mismatch = service.verifyInvitation(session, "SAM-OTHR-9999")
+        assertTrue(mismatch is EmailInviteOutcome.Denied)
+        assertEquals("invitation_email_mismatch", (mismatch as EmailInviteOutcome.Denied).reasonCode)
+
+        // Suspended / unauthorized user denied
+        backend.inviteResult = ApiResult.Success(InviteServerDecision(approved = false, reason = "account_not_eligible"))
+        val blocked = service.verifyInvitation(session, "")
+        assertTrue(blocked is EmailInviteOutcome.Denied)
+        assertEquals("account_not_eligible", (blocked as EmailInviteOutcome.Denied).reasonCode)
     }
 }

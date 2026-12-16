@@ -1,29 +1,43 @@
-# S.A.M CHAT Build & Setup Guide (Windows & Android Studio)
+# S.A.M CHAT Production Build & Supabase Email Auth Setup Guide
 
-## 1. Prerequisites (Windows 11 / 10)
+## 1. Prerequisites
 1. Install **Android Studio** (Ladybug or newer) with Android SDK 36 and JDK 17+.
-2. Create a **Supabase** project and run `supabase/migrations/0001_initial_schema.sql` in the SQL Editor.
-3. Deploy Edge Functions (`supabase functions deploy verify-invite-and-approve` and `send-push-notification`).
-4. Ensure Supabase Realtime Broadcast is enabled on your Supabase project for WebRTC offer/answer and ICE signaling.
+2. Create a **Supabase** project and apply migrations in order:
+   - `supabase/migrations/0001_initial_schema.sql`
+   - `supabase/migrations/0002_email_auth_migration.sql`
+3. Deploy all Edge Functions:
+   ```bash
+   supabase functions deploy verify-invite-and-approve
+   supabase functions deploy admin-invites
+   supabase functions deploy send-push-notification
+   ```
+4. Enable **Supabase Realtime** Broadcast on your project for WebRTC offer/answer and ICE signaling.
 
-## 2. Environment Secrets (AI Studio Secrets Panel or Local `.env`)
-Configure the following keys via the **AI Studio Secrets panel** (or local `.env` when building in Android Studio — never commit `.env` or `service_role` keys):
+## 2. Required Supabase Auth & Email Settings (Production)
+1. In **Supabase Dashboard -> Authentication -> Providers -> Email**:
+   - Enable **Email** provider.
+   - Ensure **Email OTP** (6-digit code) is enabled in your Email Auth template (`{{ .Token }}`) so `POST /auth/v1/otp` delivers a 6-digit OTP token verified via `POST /auth/v1/verify` (`type: "email"`).
+   - Configure a production **Custom SMTP** provider (e.g., Resend, Postmark, SES, SendGrid) under **Project Settings -> Authentication -> SMTP Settings** so OTP emails are reliably delivered without Supabase's low built-in rate limits.
+2. In **Supabase Dashboard -> Authentication -> Rate Limits / Security**:
+   - Keep OTP expiry at 600s (10 minutes) or stricter.
+   - Confirm RLS is enabled on all `public.*` tables and `storage.objects`.
+3. Bootstrap the first administrator:
+   - Insert your verified admin email into `public.approved_emails` and promote your initial admin profile via SQL Editor (`update public.profiles set role = 'admin', approval_status = 'approved' where email = 'you@domain.com';`).
+
+## 3. Environment Secrets (AI Studio Secrets Panel or Local `.env`)
+Configure via the **AI Studio Secrets panel** (never commit `.env` or embed `service_role` keys in the APK):
 - `SUPABASE_URL`: Your Supabase project HTTPS URL (`https://<ref>.supabase.co`)
-- `SUPABASE_ANON_KEY`: Your Supabase public anon key (protected by PostgreSQL RLS)
+- `SUPABASE_ANON_KEY`: Your Supabase public anon/publishable key (enforced by PostgreSQL RLS)
 
 *Note: No TURN server credentials are required. Calling uses `stun:stun.l.google.com:19302` for best-effort direct peer-to-peer NAT traversal.*
 
-## 3. Development Mode Phone Verification (No Paid SMS Provider Needed)
-In **`debug` builds only** (`BuildConfig.DEBUG && BuildConfig.ALLOW_DEV_OTP_BYPASS == true`):
-- Toggle **Dev Mode (No-SMS Test OTP)** on the Welcome screen.
-- Enter any valid phone number (e.g., `+880 1712345678`); no SMS will be sent.
-- Enter the documented fixed development OTP code: **`123456`**
-- Enter the documented development invitation code: **`SAM-DEV-2026`**
-- In **`release` builds**, `ALLOW_DEV_OTP_BYPASS` is `false` at compile time—production APKs require real Supabase Auth SMS OTP and Edge Function verification.
-
-## 4. Building the Android APK on Windows
-Open the project root in Android Studio or run from PowerShell:
-```powershell
-.\gradlew.bat assembleDebug
-```
-Output APK path: `app\build\outputs\apk\debug\app-debug.apk`.
+## 4. Building Debug & Production Release APKs
+- **Application ID**: `com.samchat.android`
+- **Debug APK** (`ALLOW_DEV_OTP_BYPASS = true`, `BuildConfig.DEBUG = true`):
+  ```bash
+  ./gradlew assembleDebug
+  ```
+- **Production Release APK / Bundle** (`ALLOW_DEV_OTP_BYPASS = false`, `BuildConfig.DEBUG = false`, signed with release keystore):
+  ```bash
+  ./gradlew assembleRelease
+  ```

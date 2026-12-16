@@ -7,7 +7,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,42 +23,32 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AdminPanelSettings
-import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -68,14 +57,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
-import com.example.auth.PhoneOtpAuthService
 import com.example.model.AuthStep
-import com.example.model.SupportedCountryCodes
 import com.example.ui.theme.EncryptedStatusPill
 import com.example.ui.theme.SamDisplayFont
 import com.example.ui.theme.SamEncryptedTeal
@@ -95,8 +81,8 @@ fun AuthFlowRoot(
     if (state.authStep != AuthStep.WELCOME) {
         BackHandler {
             val prev = when (state.authStep) {
-                AuthStep.PHONE_INPUT -> AuthStep.WELCOME
-                AuthStep.OTP_VERIFY -> AuthStep.PHONE_INPUT
+                AuthStep.EMAIL_INPUT -> AuthStep.WELCOME
+                AuthStep.OTP_VERIFY -> AuthStep.EMAIL_INPUT
                 AuthStep.INVITE_OR_APPROVAL -> AuthStep.OTP_VERIFY
                 AuthStep.PROFILE_SETUP -> AuthStep.INVITE_OR_APPROVAL
                 AuthStep.KEY_GENERATION -> AuthStep.PROFILE_SETUP
@@ -126,7 +112,7 @@ fun AuthFlowRoot(
             ) {
                 when (state.authStep) {
                     AuthStep.WELCOME -> WelcomeStep(state, viewModel)
-                    AuthStep.PHONE_INPUT -> PhoneInputStep(state, viewModel)
+                    AuthStep.EMAIL_INPUT -> EmailInputStep(state, viewModel)
                     AuthStep.OTP_VERIFY -> OtpVerifyStep(state, viewModel)
                     AuthStep.INVITE_OR_APPROVAL -> InviteCheckStep(state, viewModel)
                     AuthStep.PROFILE_SETUP -> ProfileSetupStep(state, viewModel)
@@ -197,17 +183,17 @@ private fun WelcomeStep(state: SamUiState, viewModel: SamChatViewModel) {
                 color = MaterialTheme.colorScheme.onSurface
             )
             InfraRow(
-                label = "Supabase Auth, RLS & Realtime",
+                label = "Supabase Email OTP, RLS & Realtime",
                 ready = state.infrastructure.supabaseConfigured,
                 detail = if (state.infrastructure.supabaseConfigured) "Configured" else "Needs SUPABASE_URL & SUPABASE_ANON_KEY"
             )
             InfraRow(
-                label = "Build Verification Mode",
+                label = "Release Integrity Mode",
                 ready = !state.infrastructure.isDevelopmentBuild || state.infrastructure.supabaseConfigured,
                 detail = if (state.infrastructure.isDevelopmentBuild) {
-                    "Development Build (Local Dev OTP available)"
+                    "Debug Build (Email OTP + Local Sandbox available)"
                 } else {
-                    "Production Build (Real SMS OTP enforced)"
+                    "Production Release (Email OTP & Server Approval enforced)"
                 }
             )
             InfraRow(
@@ -223,88 +209,29 @@ private fun WelcomeStep(state: SamUiState, viewModel: SamChatViewModel) {
         }
     }
 
-    if (state.infrastructure.isDevelopmentBuild) {
-        SamGlassCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        Icon(
-                            imageVector = Icons.Default.Security,
-                            contentDescription = null,
-                            tint = if (state.devPhoneOtpMode) SamEncryptedTeal else MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text(
-                                text = "Dev Mode (No-SMS Test OTP)",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = if (state.devPhoneOtpMode) {
-                                    "ACTIVE • Test code: ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}"
-                                } else {
-                                    "OFF • Uses real Supabase SMS OTP"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = SamMonoFont,
-                                color = if (state.devPhoneOtpMode) SamEncryptedTeal else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    Switch(
-                        checked = state.devPhoneOtpMode,
-                        onCheckedChange = { viewModel.setDevPhoneOtpMode(it) },
-                        modifier = Modifier.testTag("dev_mode_otp_switch")
-                    )
-                }
-                Text(
-                    text = "For development builds without a paid SMS provider. Never sends real SMS and is compiled out of production builds. Fixed dev OTP: ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-
-    if (!state.infrastructure.supabaseConfigured && !(state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild)) {
+    if (!state.infrastructure.supabaseConfigured) {
         SamStatusBanner(
-            title = "Real SMS Requires Supabase + SMS Provider",
-            description = if (state.infrastructure.isDevelopmentBuild) {
-                "Configure SUPABASE_URL, SUPABASE_ANON_KEY, and an SMS provider for live SMS OTP, or toggle Dev Mode above to test phone verification locally."
-            } else {
-                "Real SMS OTP requires SUPABASE_URL, SUPABASE_ANON_KEY, and an active SMS provider configured in Supabase Auth."
-            },
+            title = "Supabase Secrets Required for Email OTP",
+            description = "Configure SUPABASE_URL, SUPABASE_ANON_KEY, and SMTP in Supabase Auth to send live verification codes.",
             accentColor = SamWarningAmber,
             icon = Icons.Default.CloudOff
         )
     }
 
     Button(
-        onClick = { viewModel.setAuthStep(AuthStep.PHONE_INPUT) },
+        onClick = { viewModel.setAuthStep(AuthStep.EMAIL_INPUT) },
         modifier = Modifier
             .fillMaxWidth()
             .height(54.dp)
             .testTag("start_registration_button"),
         shape = MaterialTheme.shapes.medium
     ) {
-        Icon(Icons.Default.Phone, contentDescription = null, modifier = Modifier.size(18.dp))
+        Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = if (state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild) {
-                "Register / Sign In with Phone (Dev Mode)"
-            } else {
-                "Register / Sign In with Phone"
-            },
-            style = MaterialTheme.typography.labelLarge
-        )
+        Text("Register / Sign In with Email", style = MaterialTheme.typography.labelLarge)
     }
 
+    // Debug-only separated UI/crypto sandbox; completely compiled out / disabled in release APKs.
     if (state.infrastructure.isDevelopmentBuild) {
         SamGlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -317,13 +244,13 @@ private fun WelcomeStep(state: SamUiState, viewModel: SamChatViewModel) {
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Instant Dev Sandbox (Skip Registration)",
+                        text = "Debug UI Sandbox (Disabled in Release)",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
                 Text(
-                    text = "Launches a local workspace with real ECDH-P256 + AES-256-GCM encryption, Keystore wrapping, App Lock PIN, WebRTC UI preview, and Admin Panel.",
+                    text = "Evaluates local ECDH-P256 + AES-256-GCM encryption, Keystore wrapping, App Lock PIN, and Admin UI offline in debug builds only.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -403,117 +330,47 @@ private fun AuthStepHeader(stepNumber: Int, title: String, subtitle: String, onB
 }
 
 @Composable
-private fun PhoneInputStep(state: SamUiState, viewModel: SamChatViewModel) {
-    var countryMenuOpen by remember { mutableStateOf(false) }
-    val devModeActive = state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild
-
+private fun EmailInputStep(state: SamUiState, viewModel: SamChatViewModel) {
     AuthStepHeader(
         stepNumber = 1,
-        title = "Phone Verification",
-        subtitle = "Bangladesh (+880) and international numbers supported. Registration requires admin approval or an invite code.",
+        title = "Email Verification",
+        subtitle = "Enter your email address to receive a 6-digit verification code. Registration requires administrator approval or an invitation.",
         onBack = { viewModel.setAuthStep(AuthStep.WELCOME) }
     )
 
-    if (devModeActive) {
-        SamStatusBanner(
-            title = "Development Mode Active (No SMS Sent)",
-            description = "Supabase SMS is bypassed in this development build. Continuing will verify locally using documented test code ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}.",
-            accentColor = SamEncryptedTeal,
-            icon = Icons.Default.Security
-        )
-    }
-
     SamGlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Box {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .clickable { countryMenuOpen = true }
-                        .testTag("country_selector"),
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "${state.selectedCountry.name} (${state.selectedCountry.dialCode})",
-                            style = MaterialTheme.typography.bodyLarge
-                        )
-                        Icon(Icons.Default.ArrowDropDown, contentDescription = "Select country")
-                    }
-                }
-                DropdownMenu(
-                    expanded = countryMenuOpen,
-                    onDismissRequest = { countryMenuOpen = false }
-                ) {
-                    SupportedCountryCodes.forEach { country ->
-                        DropdownMenuItem(
-                            text = { Text("${country.name} (${country.dialCode})") },
-                            onClick = {
-                                viewModel.selectCountry(country)
-                                countryMenuOpen = false
-                            }
-                        )
-                    }
-                }
-            }
-
             OutlinedTextField(
-                value = state.phoneInput,
-                onValueChange = { viewModel.updatePhoneInput(it) },
-                label = { Text("Phone Number") },
-                prefix = {
-                    Text(
-                        text = "${state.selectedCountry.dialCode} ",
-                        fontFamily = SamMonoFont,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                value = state.emailInput,
+                onValueChange = { viewModel.updateEmailInput(it) },
+                label = { Text("Email Address") },
+                placeholder = { Text("name@organization.com") },
+                leadingIcon = {
+                    Icon(Icons.Default.Email, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 },
-                placeholder = { Text("1712345678") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("phone_number_input")
+                    .testTag("email_input")
             )
 
             state.authError?.let { err ->
                 Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
 
-            state.smsUnavailableReason?.let { explanation ->
+            state.emailAuthUnavailableReason?.let { explanation ->
                 SamStatusBanner(
-                    title = "Real SMS Authentication Unavailable",
+                    title = "Email Verification Unavailable",
                     description = explanation,
                     accentColor = SamWarningAmber,
                     icon = Icons.Default.CloudOff
                 )
-                if (state.infrastructure.isDevelopmentBuild) {
-                    OutlinedButton(
-                        onClick = { viewModel.setDevPhoneOtpMode(true) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("switch_to_dev_otp_button")
-                    ) {
-                        Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Switch to Dev Mode (Code: ${PhoneOtpAuthService.DEV_TEST_OTP_CODE})")
-                    }
-                }
             }
 
             Button(
                 onClick = { viewModel.requestOtp() },
-                enabled = !state.authLoading && (devModeActive || state.otpCooldownSeconds == 0),
+                enabled = !state.authLoading && state.otpCooldownSeconds == 0,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(52.dp)
@@ -524,11 +381,8 @@ private fun PhoneInputStep(state: SamUiState, viewModel: SamChatViewModel) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                 } else {
                     Text(
-                        when {
-                            devModeActive -> "Continue to Dev OTP (No SMS)"
-                            state.otpCooldownSeconds > 0 -> "Resend in ${state.otpCooldownSeconds}s"
-                            else -> "Request SMS OTP"
-                        }
+                        if (state.otpCooldownSeconds > 0) "Resend in ${state.otpCooldownSeconds}s"
+                        else "Send Verification Code"
                     )
                 }
             }
@@ -538,36 +392,20 @@ private fun PhoneInputStep(state: SamUiState, viewModel: SamChatViewModel) {
 
 @Composable
 private fun OtpVerifyStep(state: SamUiState, viewModel: SamChatViewModel) {
-    val devModeActive = state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild
-    val fullPhone = "${state.selectedCountry.dialCode}${state.phoneInput}"
-
     AuthStepHeader(
         stepNumber = 2,
-        title = if (devModeActive) "Verify Dev Test Code" else "Verify SMS OTP",
-        subtitle = if (devModeActive) {
-            "Development Mode for $fullPhone. No SMS was sent — enter documented test code ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}."
-        } else {
-            "Enter the 6-digit SMS code sent via Supabase Auth to $fullPhone."
-        },
-        onBack = { viewModel.setAuthStep(AuthStep.PHONE_INPUT) }
+        title = "Verify Email Code",
+        subtitle = "Enter the 6-digit verification code sent via Supabase Auth to ${state.emailInput}.",
+        onBack = { viewModel.setAuthStep(AuthStep.EMAIL_INPUT) }
     )
-
-    if (devModeActive) {
-        SamStatusBanner(
-            title = "Development Mode • Test Code: ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}",
-            description = "No SMS was transmitted. Enter ${PhoneOtpAuthService.DEV_TEST_OTP_CODE} below to verify locally. Disabled in production builds.",
-            accentColor = SamEncryptedTeal,
-            icon = Icons.Default.Security
-        )
-    }
 
     SamGlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(
                 value = state.otpInput,
                 onValueChange = { viewModel.updateOtpInput(it) },
-                label = { Text(if (devModeActive) "Dev Test Code (${PhoneOtpAuthService.DEV_TEST_OTP_CODE})" else "6-Digit SMS OTP Code") },
-                placeholder = { Text(if (devModeActive) PhoneOtpAuthService.DEV_TEST_OTP_CODE else "000000") },
+                label = { Text("6-Digit Verification Code") },
+                placeholder = { Text("000000") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
                 textStyle = MaterialTheme.typography.headlineSmall.copy(fontFamily = SamMonoFont),
@@ -591,31 +429,21 @@ private fun OtpVerifyStep(state: SamUiState, viewModel: SamChatViewModel) {
                 if (state.authLoading) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                 } else {
-                    Text(if (devModeActive) "Verify Dev Test Code" else "Verify SMS Code")
+                    Text("Verify Email Code")
                 }
             }
 
-            if (devModeActive) {
-                TextButton(
-                    onClick = {
-                        viewModel.setDevPhoneOtpMode(false)
-                        viewModel.setAuthStep(AuthStep.PHONE_INPUT)
-                    },
-                    modifier = Modifier.align(Alignment.CenterHorizontally)
-                ) {
-                    Text("Switch to Production SMS Mode")
-                }
-            } else {
-                TextButton(
-                    onClick = { viewModel.requestOtp() },
-                    enabled = state.otpCooldownSeconds == 0,
-                    modifier = Modifier.align(Alignment.CenterHorizontally)
-                ) {
-                    Text(
-                        if (state.otpCooldownSeconds > 0) "Resend available in ${state.otpCooldownSeconds}s"
-                        else "Resend SMS OTP"
-                    )
-                }
+            TextButton(
+                onClick = { viewModel.requestOtp() },
+                enabled = !state.authLoading && state.otpCooldownSeconds == 0,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .testTag("resend_otp_button")
+            ) {
+                Text(
+                    if (state.otpCooldownSeconds > 0) "Resend available in ${state.otpCooldownSeconds}s"
+                    else "Resend Verification Code"
+                )
             }
         }
     }
@@ -623,31 +451,20 @@ private fun OtpVerifyStep(state: SamUiState, viewModel: SamChatViewModel) {
 
 @Composable
 private fun InviteCheckStep(state: SamUiState, viewModel: SamChatViewModel) {
-    val devModeActive = state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild
-
     AuthStepHeader(
         stepNumber = 3,
         title = "Invitation Authorization",
-        subtitle = "S.A.M CHAT is strictly invite-only. Enter your invitation code or verify your pre-approved phone number.",
+        subtitle = "Verified as ${state.emailInput}. Enter your single-use invitation code, or continue if an administrator pre-approved your email.",
         onBack = { viewModel.setAuthStep(AuthStep.OTP_VERIFY) }
     )
-
-    if (devModeActive) {
-        SamStatusBanner(
-            title = "Dev Mode Invite Code: ${PhoneOtpAuthService.DEV_TEST_INVITE_CODE}",
-            description = "Local development build check: enter ${PhoneOtpAuthService.DEV_TEST_INVITE_CODE} below to continue without a live Supabase Edge Function.",
-            accentColor = SamEncryptedTeal,
-            icon = Icons.Default.Security
-        )
-    }
 
     SamGlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(
                 value = state.inviteCodeInput,
                 onValueChange = { viewModel.updateInviteCodeInput(it) },
-                label = { Text("Invitation Code") },
-                placeholder = { Text(if (devModeActive) PhoneOtpAuthService.DEV_TEST_INVITE_CODE else "SAM-XXXX-XXXX") },
+                label = { Text("Invitation Code (Optional if Pre-Approved)") },
+                placeholder = { Text("SAM-XXXX-XXXX") },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.titleMedium.copy(fontFamily = SamMonoFont),
                 modifier = Modifier
@@ -667,9 +484,13 @@ private fun InviteCheckStep(state: SamUiState, viewModel: SamChatViewModel) {
                     .height(52.dp)
                     .testTag("verify_invite_button")
             ) {
-                Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Verify Membership")
+                if (state.authLoading) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Verify Membership")
+                }
             }
         }
     }
@@ -686,7 +507,7 @@ private fun ProfileSetupStep(state: SamUiState, viewModel: SamChatViewModel) {
     AuthStepHeader(
         stepNumber = 4,
         title = "Identity Profile",
-        subtitle = "Choose a unique username for private friend discovery without exposing your phone number.",
+        subtitle = "Choose a unique username for private friend discovery without exposing your email address.",
         onBack = { viewModel.setAuthStep(AuthStep.INVITE_OR_APPROVAL) }
     )
 
@@ -733,7 +554,7 @@ private fun ProfileSetupStep(state: SamUiState, viewModel: SamChatViewModel) {
                 onValueChange = { viewModel.updateUsernameInput(it) },
                 label = { Text("Unique Username") },
                 prefix = { Text("@", color = MaterialTheme.colorScheme.primary) },
-                placeholder = { Text("rahim_bd") },
+                placeholder = { Text("rahim_sam") },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()

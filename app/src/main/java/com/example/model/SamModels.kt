@@ -2,31 +2,11 @@ package com.example.model
 
 import java.util.UUID
 
-data class CountryCode(
-    val name: String,
-    val iso: String,
-    val dialCode: String,
-    val flagEmoji: String
-)
-
-val SupportedCountryCodes = listOf(
-    CountryCode("Bangladesh", "BD", "+880", "BD"),
-    CountryCode("United States", "US", "+1", "US"),
-    CountryCode("United Kingdom", "GB", "+44", "UK"),
-    CountryCode("India", "IN", "+91", "IN"),
-    CountryCode("United Arab Emirates", "AE", "+971", "AE"),
-    CountryCode("Singapore", "SG", "+65", "SG"),
-    CountryCode("Canada", "CA", "+1", "CA"),
-    CountryCode("Germany", "DE", "+49", "DE"),
-    CountryCode("Malaysia", "MY", "+60", "MY"),
-    CountryCode("Australia", "AU", "+61", "AU")
-)
-
 enum class ApprovalStatus { PENDING, APPROVED, REJECTED, SUSPENDED }
 enum class UserRole { MEMBER, ADMIN }
 enum class AuthStep {
     WELCOME,
-    PHONE_INPUT,
+    EMAIL_INPUT,
     OTP_VERIFY,
     INVITE_OR_APPROVAL,
     PROFILE_SETUP,
@@ -37,7 +17,7 @@ data class UserProfile(
     val id: String,
     val username: String,
     val displayName: String,
-    val phoneE164: String,
+    val email: String,
     val avatarUri: String? = null,
     val bio: String = "Encrypted & invite-only",
     val approvalStatus: ApprovalStatus = ApprovalStatus.PENDING,
@@ -193,14 +173,14 @@ data class InvitationRecord(
     val id: String,
     val codePreview: String,
     val codeHashShort: String,
-    val targetPhoneE164: String?,
+    val targetEmail: String?,
     val expiresLabel: String,
     val status: String
 )
 
-data class ApprovedNumberRecord(
+data class ApprovedEmailRecord(
     val id: String,
-    val phoneE164: String,
+    val email: String,
     val note: String,
     val isActive: Boolean
 )
@@ -209,7 +189,7 @@ data class ManagedAccountRecord(
     val id: String,
     val username: String,
     val displayName: String,
-    val phoneMasked: String,
+    val emailMasked: String,
     val status: ApprovalStatus,
     val role: UserRole
 )
