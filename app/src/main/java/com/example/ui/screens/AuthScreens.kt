@@ -52,6 +52,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.auth.PhoneOtpAuthService
 import com.example.model.AuthStep
 import com.example.model.SupportedCountryCodes
 import com.example.ui.theme.EncryptedStatusPill
@@ -117,7 +119,7 @@ fun AuthFlowRoot(
             Column(
                 modifier = Modifier
                     .widthIn(max = 560.dp)
-                    .fillMaxSize()
+                    .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -200,9 +202,18 @@ private fun WelcomeStep(state: SamUiState, viewModel: SamChatViewModel) {
                 detail = if (state.infrastructure.supabaseConfigured) "Configured" else "Needs SUPABASE_URL & SUPABASE_ANON_KEY"
             )
             InfraRow(
-                label = "WebRTC STUN / TURN Relay",
-                ready = state.infrastructure.turnConfigured,
-                detail = if (state.infrastructure.turnConfigured) "Configured" else "Needs TURN_SERVER_URL in Secrets"
+                label = "Build Verification Mode",
+                ready = !state.infrastructure.isDevelopmentBuild || state.infrastructure.supabaseConfigured,
+                detail = if (state.infrastructure.isDevelopmentBuild) {
+                    "Development Build (Local Dev OTP available)"
+                } else {
+                    "Production Build (Real SMS OTP enforced)"
+                }
+            )
+            InfraRow(
+                label = "WebRTC Direct P2P (STUN)",
+                ready = true,
+                detail = "${state.infrastructure.stunServerUrl} (Best-effort P2P; no TURN required)"
             )
             InfraRow(
                 label = "Android Hardware Keystore",
@@ -212,10 +223,63 @@ private fun WelcomeStep(state: SamUiState, viewModel: SamChatViewModel) {
         }
     }
 
-    if (!state.infrastructure.supabaseConfigured) {
+    if (state.infrastructure.isDevelopmentBuild) {
+        SamGlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            imageVector = Icons.Default.Security,
+                            contentDescription = null,
+                            tint = if (state.devPhoneOtpMode) SamEncryptedTeal else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "Dev Mode (No-SMS Test OTP)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (state.devPhoneOtpMode) {
+                                    "ACTIVE • Test code: ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}"
+                                } else {
+                                    "OFF • Uses real Supabase SMS OTP"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = SamMonoFont,
+                                color = if (state.devPhoneOtpMode) SamEncryptedTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = state.devPhoneOtpMode,
+                        onCheckedChange = { viewModel.setDevPhoneOtpMode(it) },
+                        modifier = Modifier.testTag("dev_mode_otp_switch")
+                    )
+                }
+                Text(
+                    text = "For development builds without a paid SMS provider. Never sends real SMS and is compiled out of production builds. Fixed dev OTP: ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+
+    if (!state.infrastructure.supabaseConfigured && !(state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild)) {
         SamStatusBanner(
-            title = "Production OTP Requires Supabase Setup",
-            description = "Configure SUPABASE_URL and SUPABASE_ANON_KEY in AI Studio Secrets for live SMS OTP. You can evaluate all features immediately using Dev Test Mode below.",
+            title = "Real SMS Requires Supabase + SMS Provider",
+            description = if (state.infrastructure.isDevelopmentBuild) {
+                "Configure SUPABASE_URL, SUPABASE_ANON_KEY, and an SMS provider for live SMS OTP, or toggle Dev Mode above to test phone verification locally."
+            } else {
+                "Real SMS OTP requires SUPABASE_URL, SUPABASE_ANON_KEY, and an active SMS provider configured in Supabase Auth."
+            },
             accentColor = SamWarningAmber,
             icon = Icons.Default.CloudOff
         )
@@ -231,57 +295,66 @@ private fun WelcomeStep(state: SamUiState, viewModel: SamChatViewModel) {
     ) {
         Icon(Icons.Default.Phone, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(modifier = Modifier.width(8.dp))
-        Text("Register / Sign In with Phone", style = MaterialTheme.typography.labelLarge)
+        Text(
+            text = if (state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild) {
+                "Register / Sign In with Phone (Dev Mode)"
+            } else {
+                "Register / Sign In with Phone"
+            },
+            style = MaterialTheme.typography.labelLarge
+        )
     }
 
-    SamGlassCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Default.Security,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Development Test Mode (Separated Sandbox)",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-            Text(
-                text = "Launches a local sandbox with real ECDH-P256 + AES-256-GCM encryption, Keystore wrapping, App Lock PIN, WebRTC UI preview, and Admin Panel without faking live SMS OTP.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = { viewModel.enterDevTestMode(asAdmin = true) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("dev_mode_admin_button"),
-                    shape = MaterialTheme.shapes.small
-                ) {
-                    Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Admin Sandbox")
+    if (state.infrastructure.isDevelopmentBuild) {
+        SamGlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Security,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Instant Dev Sandbox (Skip Registration)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
-                OutlinedButton(
-                    onClick = { viewModel.enterDevTestMode(asAdmin = false) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("dev_mode_member_button"),
-                    shape = MaterialTheme.shapes.small
+                Text(
+                    text = "Launches a local workspace with real ECDH-P256 + AES-256-GCM encryption, Keystore wrapping, App Lock PIN, WebRTC UI preview, and Admin Panel.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Member Sandbox")
+                    OutlinedButton(
+                        onClick = { viewModel.enterDevTestMode(asAdmin = true) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("dev_mode_admin_button"),
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Admin Sandbox")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.enterDevTestMode(asAdmin = false) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("dev_mode_member_button"),
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Member Sandbox")
+                    }
                 }
             }
         }
@@ -332,6 +405,7 @@ private fun AuthStepHeader(stepNumber: Int, title: String, subtitle: String, onB
 @Composable
 private fun PhoneInputStep(state: SamUiState, viewModel: SamChatViewModel) {
     var countryMenuOpen by remember { mutableStateOf(false) }
+    val devModeActive = state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild
 
     AuthStepHeader(
         stepNumber = 1,
@@ -339,6 +413,15 @@ private fun PhoneInputStep(state: SamUiState, viewModel: SamChatViewModel) {
         subtitle = "Bangladesh (+880) and international numbers supported. Registration requires admin approval or an invite code.",
         onBack = { viewModel.setAuthStep(AuthStep.WELCOME) }
     )
+
+    if (devModeActive) {
+        SamStatusBanner(
+            title = "Development Mode Active (No SMS Sent)",
+            description = "Supabase SMS is bypassed in this development build. Continuing will verify locally using documented test code ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}.",
+            accentColor = SamEncryptedTeal,
+            icon = Icons.Default.Security
+        )
+    }
 
     SamGlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -406,9 +489,31 @@ private fun PhoneInputStep(state: SamUiState, viewModel: SamChatViewModel) {
                 Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
 
+            state.smsUnavailableReason?.let { explanation ->
+                SamStatusBanner(
+                    title = "Real SMS Authentication Unavailable",
+                    description = explanation,
+                    accentColor = SamWarningAmber,
+                    icon = Icons.Default.CloudOff
+                )
+                if (state.infrastructure.isDevelopmentBuild) {
+                    OutlinedButton(
+                        onClick = { viewModel.setDevPhoneOtpMode(true) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("switch_to_dev_otp_button")
+                    ) {
+                        Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Switch to Dev Mode (Code: ${PhoneOtpAuthService.DEV_TEST_OTP_CODE})")
+                    }
+                }
+            }
+
             Button(
                 onClick = { viewModel.requestOtp() },
-                enabled = !state.authLoading && state.otpCooldownSeconds == 0,
+                enabled = !state.authLoading && (devModeActive || state.otpCooldownSeconds == 0),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(52.dp)
@@ -419,8 +524,11 @@ private fun PhoneInputStep(state: SamUiState, viewModel: SamChatViewModel) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                 } else {
                     Text(
-                        if (state.otpCooldownSeconds > 0) "Resend in ${state.otpCooldownSeconds}s"
-                        else "Request OTP"
+                        when {
+                            devModeActive -> "Continue to Dev OTP (No SMS)"
+                            state.otpCooldownSeconds > 0 -> "Resend in ${state.otpCooldownSeconds}s"
+                            else -> "Request SMS OTP"
+                        }
                     )
                 }
             }
@@ -430,19 +538,36 @@ private fun PhoneInputStep(state: SamUiState, viewModel: SamChatViewModel) {
 
 @Composable
 private fun OtpVerifyStep(state: SamUiState, viewModel: SamChatViewModel) {
+    val devModeActive = state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild
+    val fullPhone = "${state.selectedCountry.dialCode}${state.phoneInput}"
+
     AuthStepHeader(
         stepNumber = 2,
-        title = "Verify OTP",
-        subtitle = "Enter the 6-digit SMS code sent to ${state.selectedCountry.dialCode}${state.phoneInput}.",
+        title = if (devModeActive) "Verify Dev Test Code" else "Verify SMS OTP",
+        subtitle = if (devModeActive) {
+            "Development Mode for $fullPhone. No SMS was sent — enter documented test code ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}."
+        } else {
+            "Enter the 6-digit SMS code sent via Supabase Auth to $fullPhone."
+        },
         onBack = { viewModel.setAuthStep(AuthStep.PHONE_INPUT) }
     )
+
+    if (devModeActive) {
+        SamStatusBanner(
+            title = "Development Mode • Test Code: ${PhoneOtpAuthService.DEV_TEST_OTP_CODE}",
+            description = "No SMS was transmitted. Enter ${PhoneOtpAuthService.DEV_TEST_OTP_CODE} below to verify locally. Disabled in production builds.",
+            accentColor = SamEncryptedTeal,
+            icon = Icons.Default.Security
+        )
+    }
 
     SamGlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(
                 value = state.otpInput,
                 onValueChange = { viewModel.updateOtpInput(it) },
-                label = { Text("6-Digit OTP Code") },
+                label = { Text(if (devModeActive) "Dev Test Code (${PhoneOtpAuthService.DEV_TEST_OTP_CODE})" else "6-Digit SMS OTP Code") },
+                placeholder = { Text(if (devModeActive) PhoneOtpAuthService.DEV_TEST_OTP_CODE else "000000") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
                 textStyle = MaterialTheme.typography.headlineSmall.copy(fontFamily = SamMonoFont),
@@ -466,19 +591,31 @@ private fun OtpVerifyStep(state: SamUiState, viewModel: SamChatViewModel) {
                 if (state.authLoading) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                 } else {
-                    Text("Verify Code")
+                    Text(if (devModeActive) "Verify Dev Test Code" else "Verify SMS Code")
                 }
             }
 
-            TextButton(
-                onClick = { viewModel.requestOtp() },
-                enabled = state.otpCooldownSeconds == 0,
-                modifier = Modifier.align(Alignment.CenterHorizontally)
-            ) {
-                Text(
-                    if (state.otpCooldownSeconds > 0) "Resend available in ${state.otpCooldownSeconds}s"
-                    else "Resend OTP"
-                )
+            if (devModeActive) {
+                TextButton(
+                    onClick = {
+                        viewModel.setDevPhoneOtpMode(false)
+                        viewModel.setAuthStep(AuthStep.PHONE_INPUT)
+                    },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Text("Switch to Production SMS Mode")
+                }
+            } else {
+                TextButton(
+                    onClick = { viewModel.requestOtp() },
+                    enabled = state.otpCooldownSeconds == 0,
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Text(
+                        if (state.otpCooldownSeconds > 0) "Resend available in ${state.otpCooldownSeconds}s"
+                        else "Resend SMS OTP"
+                    )
+                }
             }
         }
     }
@@ -486,6 +623,8 @@ private fun OtpVerifyStep(state: SamUiState, viewModel: SamChatViewModel) {
 
 @Composable
 private fun InviteCheckStep(state: SamUiState, viewModel: SamChatViewModel) {
+    val devModeActive = state.devPhoneOtpMode && state.infrastructure.isDevelopmentBuild
+
     AuthStepHeader(
         stepNumber = 3,
         title = "Invitation Authorization",
@@ -493,13 +632,22 @@ private fun InviteCheckStep(state: SamUiState, viewModel: SamChatViewModel) {
         onBack = { viewModel.setAuthStep(AuthStep.OTP_VERIFY) }
     )
 
+    if (devModeActive) {
+        SamStatusBanner(
+            title = "Dev Mode Invite Code: ${PhoneOtpAuthService.DEV_TEST_INVITE_CODE}",
+            description = "Local development build check: enter ${PhoneOtpAuthService.DEV_TEST_INVITE_CODE} below to continue without a live Supabase Edge Function.",
+            accentColor = SamEncryptedTeal,
+            icon = Icons.Default.Security
+        )
+    }
+
     SamGlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(
                 value = state.inviteCodeInput,
                 onValueChange = { viewModel.updateInviteCodeInput(it) },
                 label = { Text("Invitation Code") },
-                placeholder = { Text("SAM-XXXX-XXXX") },
+                placeholder = { Text(if (devModeActive) PhoneOtpAuthService.DEV_TEST_INVITE_CODE else "SAM-XXXX-XXXX") },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.titleMedium.copy(fontFamily = SamMonoFont),
                 modifier = Modifier

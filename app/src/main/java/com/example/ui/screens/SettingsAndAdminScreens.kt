@@ -228,7 +228,7 @@ fun SettingsScreen(
                     ToggleRow(
                         icon = Icons.Default.VisibilityOff,
                         title = "Screen Privacy (FLAG_SECURE)",
-                        subtitle = "Blocks screenshots & recent-apps thumbnail capture",
+                        subtitle = "Blocks screenshots & remote display streaming when enabled",
                         checked = state.appLockConfig.screenPrivacyEnabled,
                         onCheckedChange = { viewModel.updateSecuritySettings(screenPrivacyEnabled = it) },
                         tag = "screen_privacy_switch"

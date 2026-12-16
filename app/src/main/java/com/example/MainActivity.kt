@@ -5,18 +5,28 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Contacts
@@ -25,16 +35,23 @@ import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,6 +72,7 @@ import com.example.ui.screens.ChatThreadScreen
 import com.example.ui.screens.ChatsListScreen
 import com.example.ui.screens.ContactsScreen
 import com.example.ui.screens.GroupsScreen
+import com.example.ui.screens.IncomingCallOverlay
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.SamChatTheme
 import com.example.ui.theme.SamGradientBackdrop
@@ -81,8 +99,8 @@ class MainActivity : ComponentActivity() {
             val viewModel: SamChatViewModel = viewModel()
             val state by viewModel.uiState.collectAsStateWithLifecycle()
 
-            LaunchedEffect(state.appLockConfig.screenPrivacyEnabled) {
-                if (state.appLockConfig.screenPrivacyEnabled) {
+            LaunchedEffect(state.isAuthenticated, state.appLockConfig.screenPrivacyEnabled) {
+                if (state.isAuthenticated && state.appLockConfig.screenPrivacyEnabled) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -90,7 +108,12 @@ class MainActivity : ComponentActivity() {
             }
 
             SamChatTheme(darkTheme = state.isDarkTheme) {
-                SamChatAppRoot(viewModel = viewModel, state = state)
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    SamChatAppRoot(viewModel = viewModel, state = state)
+                }
             }
         }
     }
@@ -121,11 +144,24 @@ private fun SamChatAppRoot(
     }
 
     when {
+        state.startupError != null -> {
+            SamStartupErrorScreen(
+                errorMessage = state.startupError,
+                onRetry = { viewModel.initializeApp() },
+                onResetStorage = { viewModel.resetLocalStorageAndRetry() }
+            )
+        }
+        state.isInitializing -> {
+            SamStartupLoadingScreen()
+        }
         !state.isAuthenticated -> {
             AuthFlowRoot(state = state, viewModel = viewModel)
         }
         state.isAppLocked -> {
             AppLockScreen(state = state, viewModel = viewModel)
+        }
+        state.incomingCall != null -> {
+            IncomingCallOverlay(offer = state.incomingCall, viewModel = viewModel)
         }
         state.activeCall != null -> {
             ActiveCallOverlay(call = state.activeCall, viewModel = viewModel)
@@ -267,5 +303,93 @@ private fun TabIconWithBadge(
         }
     } else {
         Icon(icon, contentDescription = label)
+    }
+}
+
+@Composable
+private fun SamStartupLoadingScreen() {
+    SamGradientBackdrop(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Security,
+                    contentDescription = "S.A.M CHAT",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(52.dp)
+                )
+                Text(
+                    text = "S.A.M CHAT",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                Text(
+                    text = "Initializing secure workspace...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SamStartupErrorScreen(
+    errorMessage: String,
+    onRetry: () -> Unit,
+    onResetStorage: () -> Unit
+) {
+    SamGradientBackdrop(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ErrorOutline,
+                    contentDescription = "Initialization error",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(48.dp)
+                )
+                Text(
+                    text = "Startup Issue",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                Button(
+                    onClick = onRetry,
+                    modifier = Modifier.fillMaxWidth().height(50.dp)
+                ) {
+                    Text("Retry Startup")
+                }
+                OutlinedButton(
+                    onClick = onResetStorage,
+                    modifier = Modifier.fillMaxWidth().height(50.dp)
+                ) {
+                    Text("Reset Local Cache & Retry")
+                }
+            }
+        }
     }
 }

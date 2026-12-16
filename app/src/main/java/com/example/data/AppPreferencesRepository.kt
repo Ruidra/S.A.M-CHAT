@@ -47,7 +47,7 @@ class AppPreferencesRepository(private val context: Context) {
             biometricEnabled = prefs[Keys.BIOMETRIC_ENABLED] ?: false,
             autoLockSeconds = prefs[Keys.AUTO_LOCK_SECONDS] ?: 60,
             hideNotificationPreview = prefs[Keys.HIDE_NOTIF_PREVIEW] ?: true,
-            screenPrivacyEnabled = prefs[Keys.SCREEN_PRIVACY] ?: true
+            screenPrivacyEnabled = prefs[Keys.SCREEN_PRIVACY] ?: false
         )
     }
 

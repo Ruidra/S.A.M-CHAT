@@ -133,7 +133,7 @@ data class FriendRequestItem(
 )
 
 enum class CallType { VOICE, VIDEO }
-enum class CallStatus { RINGING, ACTIVE, ENDED, MISSED, REJECTED }
+enum class CallStatus { RINGING, CONNECTING, ACTIVE, ENDED, MISSED, REJECTED, FAILED, TIMEOUT }
 
 data class CallRecord(
     val id: String,
@@ -144,6 +144,14 @@ data class CallRecord(
     val isOutgoing: Boolean,
     val timestampLabel: String,
     val durationLabel: String
+)
+
+data class IncomingCallOffer(
+    val callId: String,
+    val callerId: String,
+    val callerName: String,
+    val callType: CallType,
+    val sdpOffer: String
 )
 
 data class ActiveCallState(
@@ -157,8 +165,9 @@ data class ActiveCallState(
     val isSpeakerOn: Boolean = false,
     val isCameraEnabled: Boolean = true,
     val isFrontCamera: Boolean = true,
-    val turnConfigured: Boolean = false,
-    val transportNote: String = ""
+    val iceServerLabel: String = "stun:stun.l.google.com:19302",
+    val statusDetail: String = "",
+    val failureReason: String? = null
 )
 
 enum class AppLockMode { NONE, PIN_4, PIN_6, PASSWORD }
@@ -168,7 +177,7 @@ data class AppLockConfig(
     val biometricEnabled: Boolean = false,
     val autoLockSeconds: Int = 60,
     val hideNotificationPreview: Boolean = true,
-    val screenPrivacyEnabled: Boolean = true
+    val screenPrivacyEnabled: Boolean = false
 )
 
 data class DeviceSession(
@@ -214,7 +223,8 @@ data class SecurityEventRecord(
 
 data class InfrastructureStatus(
     val supabaseConfigured: Boolean,
-    val turnConfigured: Boolean,
+    val stunServerUrl: String = "stun:stun.l.google.com:19302",
     val keystoreBacked: Boolean,
-    val isDevTestMode: Boolean
+    val isDevTestMode: Boolean,
+    val isDevelopmentBuild: Boolean = false
 )

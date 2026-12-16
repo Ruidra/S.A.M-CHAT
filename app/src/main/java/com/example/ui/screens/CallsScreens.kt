@@ -29,28 +29,39 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.ActiveCallState
 import com.example.model.CallStatus
 import com.example.model.CallType
+import com.example.model.IncomingCallOffer
 import com.example.ui.theme.AvatarMonogram
 import com.example.ui.theme.EncryptedStatusPill
 import com.example.ui.theme.SamCallGreen
@@ -64,6 +75,10 @@ import com.example.ui.theme.SamStatusBanner
 import com.example.ui.theme.SamWarningAmber
 import com.example.viewmodel.SamChatViewModel
 import com.example.viewmodel.SamUiState
+import org.webrtc.EglBase
+import org.webrtc.RendererCommon
+import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoTrack
 import java.util.Locale
 
 @Composable
@@ -84,7 +99,7 @@ fun CallsScreen(
                     fontFamily = SamDisplayFont
                 )
                 Text(
-                    text = "WebRTC 1-to-1 Voice & Video with DTLS-SRTP",
+                    text = "STUN-Only WebRTC Voice & Video • DTLS-SRTP",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -93,13 +108,13 @@ fun CallsScreen(
 
         item {
             SamStatusBanner(
-                title = if (state.infrastructure.turnConfigured) "STUN / TURN Relay Configured" else "TURN Server Not Configured",
-                description = if (state.infrastructure.turnConfigured) {
-                    "Authenticated WebRTC signaling and NAT traversal are ready."
+                title = "STUN-Only Peer-to-Peer (${state.infrastructure.stunServerUrl})",
+                description = if (state.infrastructure.supabaseConfigured) {
+                    "Signaling runs over Supabase Realtime. Direct P2P calls work on most home/Wi-Fi networks, but are not guaranteed across symmetric NATs or strict carrier firewalls without a TURN relay."
                 } else {
-                    "Set TURN_SERVER_URL in AI Studio Secrets for internet calls across cellular/symmetric NATs. Call UI controls can be tested locally."
+                    "Uses Google public STUN without TURN. Configure SUPABASE_URL & SUPABASE_ANON_KEY in Secrets to enable live offer/answer and ICE signaling."
                 },
-                accentColor = if (state.infrastructure.turnConfigured) SamCallGreen else SamWarningAmber,
+                accentColor = if (state.infrastructure.supabaseConfigured) SamCallGreen else SamWarningAmber,
                 icon = Icons.Default.Security
             )
         }
@@ -162,6 +177,11 @@ fun CallsScreen(
             }
         } else {
             items(state.callHistory, key = { it.id }) { record ->
+                val isFailed = record.status == CallStatus.MISSED ||
+                    record.status == CallStatus.FAILED ||
+                    record.status == CallStatus.TIMEOUT ||
+                    record.status == CallStatus.REJECTED
+
                 SamGlassCard(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
@@ -180,13 +200,13 @@ fun CallsScreen(
                                 Icon(
                                     imageVector = if (record.isOutgoing) Icons.AutoMirrored.Filled.CallMade else Icons.AutoMirrored.Filled.CallReceived,
                                     contentDescription = null,
-                                    tint = if (record.status == CallStatus.MISSED) SamCallRed else SamCallGreen,
+                                    tint = if (isFailed) SamCallRed else SamCallGreen,
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
                                     text = "${record.timestampLabel} • ${record.durationLabel}",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (record.status == CallStatus.MISSED) SamCallRed else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (isFailed) SamCallRed else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
@@ -207,11 +227,93 @@ fun CallsScreen(
 }
 
 @Composable
+fun IncomingCallOverlay(
+    offer: IncomingCallOffer,
+    viewModel: SamChatViewModel
+) {
+    SamGradientBackdrop(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                EncryptedStatusPill(label = "INCOMING ${offer.callType.name} CALL • STUN P2P", verified = true)
+                Spacer(modifier = Modifier.height(24.dp))
+                AvatarMonogram(name = offer.callerName, size = 112.dp, isOnline = true)
+                Text(offer.callerName, style = MaterialTheme.typography.headlineMedium, fontFamily = SamDisplayFont)
+                Text(
+                    text = "Incoming direct peer-to-peer WebRTC call",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(
+                        onClick = { viewModel.rejectIncomingCall() },
+                        modifier = Modifier
+                            .size(68.dp)
+                            .testTag("reject_incoming_call"),
+                        shape = CircleShape,
+                        color = SamCallRed
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.CallEnd, contentDescription = "Decline call", tint = Color.White, modifier = Modifier.size(30.dp))
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Decline", style = MaterialTheme.typography.labelMedium)
+                }
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(
+                        onClick = { viewModel.acceptIncomingCall() },
+                        modifier = Modifier
+                            .size(68.dp)
+                            .testTag("accept_incoming_call"),
+                        shape = CircleShape,
+                        color = SamCallGreen
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (offer.callType == CallType.VIDEO) Icons.Default.Videocam else Icons.Default.Call,
+                                contentDescription = "Accept call",
+                                tint = Color.White,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Accept", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun ActiveCallOverlay(
     call: ActiveCallState,
     viewModel: SamChatViewModel
 ) {
     val context = LocalContext.current
+    val localVideoTrack by viewModel.webRtcEngine.localVideoTrackFlow.collectAsStateWithLifecycle()
+    val remoteVideoTrack by viewModel.webRtcEngine.remoteVideoTrackFlow.collectAsStateWithLifecycle()
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { }
@@ -232,11 +334,19 @@ fun ActiveCallOverlay(
         }
     }
 
+    val isFailureState = call.status == CallStatus.FAILED ||
+        call.status == CallStatus.TIMEOUT ||
+        call.status == CallStatus.REJECTED
+
     val mins = call.elapsedSeconds / 60
     val secs = call.elapsedSeconds % 60
     val statusLine = when (call.status) {
-        CallStatus.RINGING -> "Connecting WebRTC signaling..."
+        CallStatus.RINGING -> "Ringing peer..."
+        CallStatus.CONNECTING -> "Negotiating ICE (STUN)..."
         CallStatus.ACTIVE -> String.format(Locale.US, "%02d:%02d", mins, secs)
+        CallStatus.TIMEOUT -> "Connection Timed Out"
+        CallStatus.FAILED -> "P2P Connection Failed"
+        CallStatus.REJECTED -> "Call Declined"
         else -> call.status.name
     }
 
@@ -254,42 +364,123 @@ fun ActiveCallOverlay(
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 EncryptedStatusPill(
-                    label = if (call.turnConfigured) "DTLS-SRTP • TURN READY" else "LOCAL CALL PREVIEW • NO TURN",
-                    verified = call.turnConfigured
+                    label = if (call.status == CallStatus.ACTIVE) "CONNECTED • ${call.iceServerLabel}" else "STUN P2P • ${call.iceServerLabel}",
+                    verified = call.status == CallStatus.ACTIVE
                 )
-                Spacer(modifier = Modifier.height(16.dp))
-                AvatarMonogram(name = call.peerName, size = 104.dp, isOnline = true)
                 Spacer(modifier = Modifier.height(10.dp))
+                AvatarMonogram(name = call.peerName, size = 88.dp, isOnline = call.status == CallStatus.ACTIVE)
                 Text(call.peerName, style = MaterialTheme.typography.headlineMedium, fontFamily = SamDisplayFont)
                 Text(
                     text = statusLine,
                     style = MaterialTheme.typography.titleLarge,
                     fontFamily = SamMonoFont,
-                    color = MaterialTheme.colorScheme.primary
+                    color = if (isFailureState) SamCallRed else MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = call.transportNote,
+                    text = call.statusDetail,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
                 )
             }
 
-            if (call.callType == CallType.VIDEO) {
+            if (isFailureState) {
+                SamGlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = SamCallRed,
+                            modifier = Modifier.size(34.dp)
+                        )
+                        Text(
+                            text = "Direct Peer-to-Peer Connection Unavailable",
+                            style = MaterialTheme.typography.titleMedium,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = call.failureReason
+                                ?: "Unable to establish a direct connection with ${call.peerName} using STUN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = { viewModel.retryActiveCall() },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("retry_call_button")
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Retry Call")
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.endActiveCall() },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("close_failed_call_button")
+                            ) {
+                                Text("Close")
+                            }
+                        }
+                    }
+                }
+            } else if (call.callType == CallType.VIDEO) {
                 SamGlassCard(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(180.dp)
+                        .height(220.dp)
                 ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                        Text(
-                            text = if (call.isCameraEnabled) {
-                                "Camera Preview Active (${if (call.isFrontCamera) "Front" else "Rear"})"
-                            } else {
-                                "Camera Paused"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        val remoteTrack = remoteVideoTrack
+                        val localTrack = localVideoTrack
+                        if (remoteTrack != null) {
+                            WebRtcVideoRenderer(
+                                videoTrack = remoteTrack,
+                                eglContext = viewModel.webRtcEngine.eglContext,
+                                mirror = false,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = if (call.status == CallStatus.ACTIVE) "Remote video stream active" else "Waiting for peer video...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        if (localTrack != null && call.isCameraEnabled) {
+                            Surface(
+                                modifier = Modifier
+                                    .size(width = 92.dp, height = 132.dp)
+                                    .align(Alignment.BottomEnd)
+                                    .padding(10.dp),
+                                shape = MaterialTheme.shapes.small,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                            ) {
+                                WebRtcVideoRenderer(
+                                    videoTrack = localTrack,
+                                    eglContext = viewModel.webRtcEngine.eglContext,
+                                    mirror = call.isFrontCamera,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(MaterialTheme.shapes.small)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -358,6 +549,41 @@ fun ActiveCallOverlay(
             }
         }
     }
+}
+
+@Composable
+private fun WebRtcVideoRenderer(
+    videoTrack: VideoTrack,
+    eglContext: EglBase.Context,
+    mirror: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val rendererRef = androidx.compose.runtime.remember { mutableListOf<SurfaceViewRenderer>() }
+    DisposableEffect(videoTrack) {
+        onDispose {
+            rendererRef.forEach { r ->
+                runCatching { videoTrack.removeSink(r) }
+                runCatching { r.release() }
+            }
+            rendererRef.clear()
+        }
+    }
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            SurfaceViewRenderer(ctx).apply {
+                init(eglContext, null)
+                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                setMirror(mirror)
+                setEnableHardwareScaler(true)
+                videoTrack.addSink(this)
+                rendererRef.add(this)
+            }
+        },
+        update = { view ->
+            view.setMirror(mirror)
+        }
+    )
 }
 
 @Composable

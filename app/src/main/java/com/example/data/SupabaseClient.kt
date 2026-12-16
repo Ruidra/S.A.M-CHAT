@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.example.BuildConfig
+import com.example.auth.PhoneOtpBackend
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -14,7 +15,14 @@ import java.util.concurrent.TimeUnit
 object SupabaseConfig {
     val supabaseUrl: String = BuildConfig.SUPABASE_URL.trim().trimEnd('/')
     val supabaseAnonKey: String = BuildConfig.SUPABASE_ANON_KEY.trim()
-    val turnServerUrl: String = BuildConfig.TURN_SERVER_URL.trim()
+    const val GOOGLE_STUN_URL: String = "stun:stun.l.google.com:19302"
+
+    /**
+     * Compile-time build-type check. Only true in debug/development builds;
+     * forced to false in release/production APKs.
+     */
+    val isDevelopmentBuild: Boolean
+        get() = BuildConfig.DEBUG && BuildConfig.ALLOW_DEV_OTP_BYPASS
 
     val isSupabaseConfigured: Boolean
         get() = supabaseUrl.startsWith("https://") &&
@@ -22,9 +30,13 @@ object SupabaseConfig {
             supabaseAnonKey.isNotBlank() &&
             !supabaseAnonKey.contains("YOUR_SUPABASE_ANON_KEY")
 
-    val isTurnConfigured: Boolean
-        get() = turnServerUrl.startsWith("turn:") &&
-            !turnServerUrl.contains("your-turn-server")
+    val realtimeWebSocketUrl: String
+        get() {
+            val wsBase = supabaseUrl
+                .replaceFirst("https://", "wss://")
+                .replaceFirst("http://", "ws://")
+            return "$wsBase/realtime/v1/websocket?apikey=$supabaseAnonKey&vsn=1.0.0"
+        }
 }
 
 sealed class ApiResult<out T> {
@@ -48,10 +60,13 @@ class SupabaseClient(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
-) {
+) : PhoneOtpBackend {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun requestPhoneOtp(phoneE164: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
+    override val isConfigured: Boolean
+        get() = SupabaseConfig.isSupabaseConfigured
+
+    override suspend fun requestPhoneOtp(phoneE164: String): ApiResult<Unit> = withContext(Dispatchers.IO) {
         if (!SupabaseConfig.isSupabaseConfigured) {
             return@withContext ApiResult.Failure(
                 "Supabase URL and Anon Key are not configured in AI Studio Secrets."
@@ -71,7 +86,7 @@ class SupabaseClient(
         executeUnit(request)
     }
 
-    suspend fun verifyPhoneOtp(phoneE164: String, otpCode: String): ApiResult<SupabaseAuthSession> =
+    override suspend fun verifyPhoneOtp(phoneE164: String, otpCode: String): ApiResult<SupabaseAuthSession> =
         withContext(Dispatchers.IO) {
             if (!SupabaseConfig.isSupabaseConfigured) {
                 return@withContext ApiResult.Failure("Supabase backend not configured.")
@@ -92,12 +107,8 @@ class SupabaseClient(
                 httpClient.newCall(request).execute().use { response ->
                     val bodyStr = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
-                        val errMsg = runCatching { JSONObject(bodyStr).optString("msg", bodyStr) }
-                            .getOrDefault(bodyStr)
-                        return@withContext ApiResult.Failure(
-                            errMsg.ifBlank { "OTP verification failed (${response.code})" },
-                            response.code
-                        )
+                        val errMsg = extractSupabaseErrorMessage(bodyStr, response.code)
+                        return@withContext ApiResult.Failure(errMsg, response.code)
                     }
                     val json = JSONObject(bodyStr)
                     val user = json.getJSONObject("user")
@@ -115,7 +126,7 @@ class SupabaseClient(
             }
         }
 
-    suspend fun verifyInviteOrAllowlist(
+    override suspend fun verifyInviteOrAllowlist(
         accessToken: String,
         inviteCode: String?,
         phoneE164: String
@@ -244,6 +255,61 @@ class SupabaseClient(
         executeUnit(request)
     }
 
+    suspend fun createCallRecord(
+        accessToken: String,
+        callId: String,
+        callerId: String,
+        calleeId: String,
+        callType: String,
+        sdpOffer: String
+    ): ApiResult<Unit> = withContext(Dispatchers.IO) {
+        if (!SupabaseConfig.isSupabaseConfigured) {
+            return@withContext ApiResult.Failure("Supabase backend not configured.")
+        }
+        val body = JSONObject().apply {
+            put("id", callId)
+            put("caller_id", callerId)
+            put("callee_id", calleeId)
+            put("call_type", callType)
+            put("status", "ringing")
+            put("sdp_offer", sdpOffer)
+        }
+        val request = Request.Builder()
+            .url("${SupabaseConfig.supabaseUrl}/rest/v1/calls")
+            .addHeader("apikey", SupabaseConfig.supabaseAnonKey)
+            .addHeader("Authorization", "Bearer $accessToken")
+            .post(body.toString().toRequestBody(jsonMediaType))
+            .build()
+        executeUnit(request)
+    }
+
+    suspend fun updateCallRecord(
+        accessToken: String,
+        callId: String,
+        status: String,
+        sdpAnswer: String? = null,
+        durationSeconds: Int? = null
+    ): ApiResult<Unit> = withContext(Dispatchers.IO) {
+        if (!SupabaseConfig.isSupabaseConfigured) {
+            return@withContext ApiResult.Failure("Supabase backend not configured.")
+        }
+        val body = JSONObject().apply {
+            put("status", status)
+            if (sdpAnswer != null) put("sdp_answer", sdpAnswer)
+            if (durationSeconds != null) put("duration_seconds", durationSeconds)
+            if (status in listOf("ended", "missed", "rejected")) {
+                put("ended_at", java.time.Instant.now().toString())
+            }
+        }
+        val request = Request.Builder()
+            .url("${SupabaseConfig.supabaseUrl}/rest/v1/calls?id=eq.$callId")
+            .addHeader("apikey", SupabaseConfig.supabaseAnonKey)
+            .addHeader("Authorization", "Bearer $accessToken")
+            .patch(body.toString().toRequestBody(jsonMediaType))
+            .build()
+        executeUnit(request)
+    }
+
     private fun executeUnit(request: Request): ApiResult<Unit> {
         return runCatching {
             httpClient.newCall(request).execute().use { response ->
@@ -252,7 +318,7 @@ class SupabaseClient(
                 } else {
                     val body = response.body?.string().orEmpty()
                     ApiResult.Failure(
-                        body.ifBlank { "Request failed (${response.code})" },
+                        extractSupabaseErrorMessage(body, response.code),
                         response.code
                     )
                 }
@@ -260,5 +326,14 @@ class SupabaseClient(
         }.getOrElse { e ->
             ApiResult.Failure(e.localizedMessage ?: "Network error")
         }
+    }
+
+    private fun extractSupabaseErrorMessage(rawBody: String, httpCode: Int): String {
+        val parsed = runCatching {
+            val json = JSONObject(rawBody)
+            listOf("msg", "error_description", "message", "error")
+                .firstNotNullOfOrNull { key -> json.optString(key).takeIf { it.isNotBlank() } }
+        }.getOrNull()
+        return parsed ?: rawBody.ifBlank { "Request failed ($httpCode)" }
     }
 }

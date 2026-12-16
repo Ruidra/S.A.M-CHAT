@@ -1,9 +1,22 @@
 package com.example.viewmodel
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.auth.InviteVerifyOutcome
+import com.example.auth.OtpRequestOutcome
+import com.example.auth.OtpVerifyOutcome
+import com.example.auth.PhoneOtpAuthService
+import com.example.calling.CallSignal
+import com.example.calling.CallSignalingTransport
+import com.example.calling.StunOnlyIceServerProvider
+import com.example.calling.SupabaseRealtimeSignaling
+import com.example.calling.WebRtcCallEngine
+import com.example.calling.WebRtcConnectionEvent
 import com.example.crypto.SamCryptoEngine
 import com.example.data.ApiResult
 import com.example.data.AppPreferencesRepository
@@ -20,6 +33,7 @@ import com.example.model.AuthStep
 import com.example.model.CallRecord
 import com.example.model.CallStatus
 import com.example.model.CallType
+import com.example.model.IncomingCallOffer
 import com.example.model.ChatMessage
 import com.example.model.ConversationSummary
 import com.example.model.ConversationType
@@ -53,6 +67,8 @@ import java.util.UUID
 enum class ChatFilter { ALL, UNREAD, ARCHIVED }
 
 data class SamUiState(
+    val isInitializing: Boolean = true,
+    val startupError: String? = null,
     val isAuthenticated: Boolean = false,
     val isAppLocked: Boolean = false,
     val authStep: AuthStep = AuthStep.WELCOME,
@@ -64,6 +80,8 @@ data class SamUiState(
     val usernameInput: String = "",
     val displayNameInput: String = "",
     val avatarUriInput: String? = null,
+    val devPhoneOtpMode: Boolean = false,
+    val smsUnavailableReason: String? = null,
     val authLoading: Boolean = false,
     val authError: String? = null,
     val lockError: String? = null,
@@ -73,9 +91,10 @@ data class SamUiState(
     val cryptoIdentity: CryptoIdentity? = null,
     val infrastructure: InfrastructureStatus = InfrastructureStatus(
         supabaseConfigured = SupabaseConfig.isSupabaseConfigured,
-        turnConfigured = SupabaseConfig.isTurnConfigured,
+        stunServerUrl = SupabaseConfig.GOOGLE_STUN_URL,
         keystoreBacked = SamCryptoEngine.isAndroidKeystoreAvailable(),
-        isDevTestMode = false
+        isDevTestMode = false,
+        isDevelopmentBuild = SupabaseConfig.isDevelopmentBuild
     ),
     val chatSearchQuery: String = "",
     val chatFilter: ChatFilter = ChatFilter.ALL,
@@ -87,6 +106,7 @@ data class SamUiState(
     val searchedUserResult: FriendContact? = null,
     val callHistory: List<CallRecord> = emptyList(),
     val activeCall: ActiveCallState? = null,
+    val incomingCall: IncomingCallOffer? = null,
     val devices: List<DeviceSession> = emptyList(),
     val invitations: List<InvitationRecord> = emptyList(),
     val approvedNumbers: List<ApprovedNumberRecord> = emptyList(),
@@ -99,6 +119,10 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
 
     private val prefsRepo = AppPreferencesRepository(application.applicationContext)
     private val supabaseClient = SupabaseClient()
+    private val phoneOtpAuthService = PhoneOtpAuthService(supabaseClient, SupabaseConfig.isDevelopmentBuild)
+    private val iceServerProvider = StunOnlyIceServerProvider()
+    private val signaling: CallSignalingTransport = SupabaseRealtimeSignaling()
+    val webRtcEngine = WebRtcCallEngine(application.applicationContext, iceServerProvider)
 
     private val _uiState = MutableStateFlow(SamUiState())
     val uiState: StateFlow<SamUiState> = _uiState.asStateFlow()
@@ -107,23 +131,192 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     private var activeSession: SupabaseAuthSession? = null
     private var otpTimerJob: Job? = null
     private var callTimerJob: Job? = null
+    private var callTimeoutJob: Job? = null
 
     init {
+        initializeApp()
+        observeWebRtcAndSignaling()
+    }
+
+    fun initializeApp() {
+        _uiState.update { it.copy(isInitializing = true, startupError = null) }
         viewModelScope.launch {
-            prefsRepo.isDarkThemeFlow.collect { dark ->
-                _uiState.update { it.copy(isDarkTheme = dark) }
+            runCatching {
+                prefsRepo.isDarkThemeFlow.collect { dark ->
+                    _uiState.update { it.copy(isDarkTheme = dark, isInitializing = false) }
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isInitializing = false,
+                        startupError = err.localizedMessage ?: "Failed loading application preferences."
+                    )
+                }
             }
         }
         viewModelScope.launch {
-            prefsRepo.appLockConfigFlow.collect { lockCfg ->
-                _uiState.update { state ->
-                    val shouldLock = state.isAuthenticated &&
-                        lockCfg.mode != AppLockMode.NONE &&
-                        state.appLockConfig.mode == AppLockMode.NONE
-                    state.copy(
-                        appLockConfig = lockCfg,
-                        isAppLocked = if (lockCfg.mode == AppLockMode.NONE) false else state.isAppLocked || shouldLock
-                    )
+            runCatching {
+                prefsRepo.appLockConfigFlow.collect { lockCfg ->
+                    _uiState.update { state ->
+                        val shouldLock = state.isAuthenticated &&
+                            lockCfg.mode != AppLockMode.NONE &&
+                            state.appLockConfig.mode == AppLockMode.NONE
+                        state.copy(
+                            appLockConfig = lockCfg,
+                            isInitializing = false,
+                            isAppLocked = if (lockCfg.mode == AppLockMode.NONE) false else state.isAppLocked || shouldLock
+                        )
+                    }
+                }
+            }.onFailure {
+                // Non-fatal fallback: keep default lock config and let Welcome screen render
+                _uiState.update { it.copy(isInitializing = false) }
+            }
+        }
+        viewModelScope.launch {
+            delay(600)
+            _uiState.update { it.copy(isInitializing = false) }
+        }
+    }
+
+    fun resetLocalStorageAndRetry() {
+        viewModelScope.launch {
+            runCatching { prefsRepo.wipeLocalKeysAndSession() }
+            initializeApp()
+        }
+    }
+
+    private fun observeWebRtcAndSignaling() {
+        viewModelScope.launch {
+            webRtcEngine.connectionEvent.collect { event ->
+                val cur = _uiState.value.activeCall ?: return@collect
+                when (event) {
+                    WebRtcConnectionEvent.CreatingOffer -> {
+                        _uiState.update {
+                            it.copy(activeCall = cur.copy(status = CallStatus.RINGING, statusDetail = "Creating SDP offer..."))
+                        }
+                    }
+                    WebRtcConnectionEvent.WaitingForPeer -> {
+                        _uiState.update {
+                            it.copy(activeCall = cur.copy(status = CallStatus.RINGING, statusDetail = "Ringing peer via Supabase Realtime..."))
+                        }
+                    }
+                    WebRtcConnectionEvent.ConnectingIce -> {
+                        _uiState.update {
+                            it.copy(activeCall = cur.copy(status = CallStatus.CONNECTING, statusDetail = "Negotiating direct P2P ICE via ${iceServerProvider.primaryLabel}..."))
+                        }
+                    }
+                    WebRtcConnectionEvent.Connected -> {
+                        callTimeoutJob?.cancel()
+                        _uiState.update {
+                            it.copy(
+                                activeCall = cur.copy(
+                                    status = CallStatus.ACTIVE,
+                                    statusDetail = "Direct P2P Connected (STUN)",
+                                    failureReason = null
+                                )
+                            )
+                        }
+                        startActiveCallDurationTimer(cur.callId)
+                        activeSession?.let { sess ->
+                            viewModelScope.launch {
+                                supabaseClient.updateCallRecord(sess.accessToken, cur.callId, "active")
+                            }
+                        }
+                    }
+                    is WebRtcConnectionEvent.Failed -> {
+                        callTimeoutJob?.cancel()
+                        callTimerJob?.cancel()
+                        _uiState.update {
+                            it.copy(
+                                activeCall = cur.copy(
+                                    status = CallStatus.FAILED,
+                                    statusDetail = "Direct P2P connection failed",
+                                    failureReason = event.reason
+                                )
+                            )
+                        }
+                    }
+                    WebRtcConnectionEvent.Idle -> Unit
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            signaling.incomingSignals.collect { signal ->
+                when (signal) {
+                    is CallSignal.Offer -> {
+                        if (_uiState.value.activeCall == null) {
+                            _uiState.update {
+                                it.copy(
+                                    incomingCall = IncomingCallOffer(
+                                        callId = signal.callId,
+                                        callerId = signal.callerId,
+                                        callerName = signal.callerName,
+                                        callType = if (signal.callType.equals("VIDEO", true)) CallType.VIDEO else CallType.VOICE,
+                                        sdpOffer = signal.sdp
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    is CallSignal.Answer -> {
+                        val cur = _uiState.value.activeCall
+                        if (cur != null && cur.callId == signal.callId) {
+                            webRtcEngine.applyRemoteAnswer(signal.sdp) { err ->
+                                markActiveCallFailed(err)
+                            }
+                        }
+                    }
+                    is CallSignal.IceCandidate -> {
+                        val cur = _uiState.value.activeCall
+                        if (cur != null && cur.callId == signal.callId) {
+                            webRtcEngine.addRemoteIceCandidate(signal.sdpMid, signal.sdpMLineIndex, signal.candidate)
+                        }
+                    }
+                    is CallSignal.Hangup -> {
+                        val cur = _uiState.value.activeCall
+                        if (cur != null && cur.callId == signal.callId) {
+                            callTimeoutJob?.cancel()
+                            callTimerJob?.cancel()
+                            webRtcEngine.close()
+                            _uiState.update {
+                                it.copy(
+                                    activeCall = null,
+                                    toastMessage = signal.reason
+                                )
+                            }
+                        }
+                        if (_uiState.value.incomingCall?.callId == signal.callId) {
+                            _uiState.update { it.copy(incomingCall = null) }
+                        }
+                    }
+                    is CallSignal.Reject -> {
+                        val cur = _uiState.value.activeCall
+                        if (cur != null && cur.callId == signal.callId) {
+                            callTimeoutJob?.cancel()
+                            callTimerJob?.cancel()
+                            webRtcEngine.close()
+                            _uiState.update {
+                                it.copy(
+                                    activeCall = cur.copy(
+                                        status = CallStatus.REJECTED,
+                                        statusDetail = "Call declined by peer",
+                                        failureReason = "${cur.peerName} declined the call."
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            signaling.signalingErrors.collect { err ->
+                val cur = _uiState.value.activeCall
+                if (cur != null && cur.status != CallStatus.ACTIVE) {
+                    markActiveCallFailed(err)
                 }
             }
         }
@@ -138,7 +331,27 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setAuthStep(step: AuthStep) {
-        _uiState.update { it.copy(authStep = step, authError = null) }
+        _uiState.update { it.copy(authStep = step, authError = null, smsUnavailableReason = null) }
+    }
+
+    fun setDevPhoneOtpMode(enabled: Boolean) {
+        if (enabled && !SupabaseConfig.isDevelopmentBuild) {
+            _uiState.update {
+                it.copy(
+                    devPhoneOtpMode = false,
+                    authError = "Development OTP mode is strictly disabled in production builds."
+                )
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                devPhoneOtpMode = enabled,
+                authError = null,
+                smsUnavailableReason = null,
+                otpInput = ""
+            )
+        }
     }
 
     fun selectCountry(country: CountryCode) {
@@ -146,7 +359,13 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updatePhoneInput(value: String) {
-        _uiState.update { it.copy(phoneInput = value.filter { ch -> ch.isDigit() }, authError = null) }
+        _uiState.update {
+            it.copy(
+                phoneInput = value.filter { ch -> ch.isDigit() },
+                authError = null,
+                smsUnavailableReason = null
+            )
+        }
     }
 
     fun updateOtpInput(value: String) {
@@ -177,35 +396,55 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun requestOtp() {
-        val digits = _uiState.value.phoneInput
+        val state = _uiState.value
+        val digits = state.phoneInput
         if (digits.length < 6 || digits.length > 14) {
             _uiState.update { it.copy(authError = "Enter a valid phone number (6–14 digits).") }
             return
         }
-        if (_uiState.value.otpCooldownSeconds > 0) {
-            _uiState.update { it.copy(authError = "Please wait before requesting another OTP.") }
+        val usingDevMode = state.devPhoneOtpMode && SupabaseConfig.isDevelopmentBuild
+        if (!usingDevMode && state.otpCooldownSeconds > 0) {
+            _uiState.update { it.copy(authError = "Please wait before requesting another SMS OTP.") }
             return
         }
         val phoneE164 = formattedPhoneE164()
         viewModelScope.launch {
-            _uiState.update { it.copy(authLoading = true, authError = null) }
-            when (val res = supabaseClient.requestPhoneOtp(phoneE164)) {
-                is ApiResult.Success -> {
+            _uiState.update { it.copy(authLoading = true, authError = null, smsUnavailableReason = null) }
+            when (val outcome = phoneOtpAuthService.requestOtp(phoneE164, useDevMode = state.devPhoneOtpMode)) {
+                is OtpRequestOutcome.ProductionSmsSent -> {
                     startOtpCooldown()
                     _uiState.update {
                         it.copy(
                             authLoading = false,
                             authStep = AuthStep.OTP_VERIFY,
-                            toastMessage = "OTP dispatched to $phoneE164"
+                            smsUnavailableReason = null,
+                            toastMessage = "SMS OTP sent to ${outcome.phoneE164} via Supabase Auth."
                         )
                     }
                 }
-                is ApiResult.Failure -> {
+                is OtpRequestOutcome.DevModeReady -> {
                     _uiState.update {
                         it.copy(
                             authLoading = false,
-                            authError = "${res.message} Use Dev Test Mode on the Welcome screen to preview locally without SMS credentials."
+                            authStep = AuthStep.OTP_VERIFY,
+                            smsUnavailableReason = null,
+                            otpInput = "",
+                            toastMessage = "Dev Mode active (no SMS sent). Enter code ${outcome.documentedTestCode}."
                         )
+                    }
+                }
+                is OtpRequestOutcome.SmsUnavailable -> {
+                    _uiState.update {
+                        it.copy(
+                            authLoading = false,
+                            smsUnavailableReason = outcome.explanation,
+                            authError = null
+                        )
+                    }
+                }
+                is OtpRequestOutcome.ValidationError -> {
+                    _uiState.update {
+                        it.copy(authLoading = false, authError = outcome.message)
                     }
                 }
             }
@@ -213,55 +452,58 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun verifyOtp() {
-        val otp = _uiState.value.otpInput
-        if (otp.length != 6) {
-            _uiState.update { it.copy(authError = "Enter the 6-digit verification code.") }
-            return
-        }
+        val state = _uiState.value
         val phoneE164 = formattedPhoneE164()
         viewModelScope.launch {
             _uiState.update { it.copy(authLoading = true, authError = null) }
-            when (val res = supabaseClient.verifyPhoneOtp(phoneE164, otp)) {
-                is ApiResult.Success -> {
-                    activeSession = res.data
+            when (val outcome = phoneOtpAuthService.verifyOtp(phoneE164, state.otpInput, state.devPhoneOtpMode)) {
+                is OtpVerifyOutcome.ProductionVerified -> {
+                    activeSession = outcome.session
                     _uiState.update {
                         it.copy(authLoading = false, authStep = AuthStep.INVITE_OR_APPROVAL)
                     }
                 }
-                is ApiResult.Failure -> {
-                    _uiState.update { it.copy(authLoading = false, authError = res.message) }
+                is OtpVerifyOutcome.DevVerified -> {
+                    activeSession = null
+                    _uiState.update {
+                        it.copy(
+                            authLoading = false,
+                            authStep = AuthStep.INVITE_OR_APPROVAL,
+                            toastMessage = "Dev Mode test code verified locally (no SMS used)."
+                        )
+                    }
+                }
+                is OtpVerifyOutcome.Error -> {
+                    _uiState.update { it.copy(authLoading = false, authError = outcome.message) }
                 }
             }
         }
     }
 
     fun verifyInvitation() {
-        val session = activeSession
-        val invite = _uiState.value.inviteCodeInput.trim()
-        if (session == null) {
-            _uiState.update { it.copy(authError = "Session missing. Verify OTP first.") }
-            return
-        }
-        if (invite.length < 6) {
-            _uiState.update { it.copy(authError = "Enter your administrator-issued invitation code.") }
-            return
-        }
+        val state = _uiState.value
+        val phoneE164 = activeSession?.phone ?: formattedPhoneE164()
+        val approvedPhones = state.approvedNumbers.filter { it.isActive }.map { it.phoneE164 }.toSet()
+        val activeInvites = state.invitations.filter { it.status == "active" }.map { it.codePreview }.toSet()
+
         viewModelScope.launch {
             _uiState.update { it.copy(authLoading = true, authError = null) }
-            when (val res = supabaseClient.verifyInviteOrAllowlist(session.accessToken, invite, session.phone)) {
-                is ApiResult.Success -> {
-                    if (res.data) {
-                        _uiState.update {
-                            it.copy(authLoading = false, authStep = AuthStep.PROFILE_SETUP)
-                        }
-                    } else {
-                        _uiState.update {
-                            it.copy(authLoading = false, authError = "Invitation not approved or expired.")
-                        }
+            val outcome = phoneOtpAuthService.verifyInvitation(
+                session = activeSession,
+                inviteCode = state.inviteCodeInput,
+                phoneE164 = phoneE164,
+                useDevMode = state.devPhoneOtpMode,
+                localApprovedPhones = approvedPhones,
+                localActiveInvites = activeInvites
+            )
+            when (outcome) {
+                is InviteVerifyOutcome.Approved -> {
+                    _uiState.update {
+                        it.copy(authLoading = false, authStep = AuthStep.PROFILE_SETUP)
                     }
                 }
-                is ApiResult.Failure -> {
-                    _uiState.update { it.copy(authLoading = false, authError = res.message) }
+                is InviteVerifyOutcome.Error -> {
+                    _uiState.update { it.copy(authLoading = false, authError = outcome.message) }
                 }
             }
         }
@@ -322,6 +564,12 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
      * App Lock, and Admin tools locally when Supabase/SMS/TURN credentials are not yet configured.
      */
     fun enterDevTestMode(asAdmin: Boolean = true) {
+        if (!SupabaseConfig.isDevelopmentBuild) {
+            _uiState.update {
+                it.copy(authError = "Development sandbox mode is disabled in production builds.")
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(authLoading = true, authError = null) }
             val (identity, privKey) = prefsRepo.getOrCreateDeviceCryptoIdentity()
@@ -346,6 +594,9 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     ) {
         val lockCfg = _uiState.value.appLockConfig
         if (!isDevMode) {
+            activeSession?.let { sess ->
+                signaling.connectInbox(profile.id, sess.accessToken)
+            }
             _uiState.update {
                 it.copy(
                     isAuthenticated = true,
@@ -1027,16 +1278,39 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // --- WebRTC Voice & Video Calling ---
+    // --- WebRTC Voice & Video Calling (STUN-only: stun:stun.l.google.com:19302) ---
 
     fun startCall(peerId: String, peerName: String, callType: CallType) {
-        val turnReady = SupabaseConfig.isTurnConfigured
-        val transportNote = if (turnReady && SupabaseConfig.isSupabaseConfigured) {
-            "Signaling via Supabase Realtime • TURN ${SupabaseConfig.turnServerUrl}"
-        } else {
-            "Local Call UI Preview • Configure TURN_SERVER_URL & Supabase Realtime for internet calls"
-        }
         val callId = UUID.randomUUID().toString()
+        val session = activeSession
+        val selfUser = _uiState.value.currentUser
+
+        callTimeoutJob?.cancel()
+        callTimerJob?.cancel()
+
+        if (!SupabaseConfig.isSupabaseConfigured || session == null || selfUser == null) {
+            _uiState.update {
+                it.copy(
+                    activeCall = ActiveCallState(
+                        callId = callId,
+                        peerId = peerId,
+                        peerName = peerName,
+                        callType = callType,
+                        status = CallStatus.FAILED,
+                        isCameraEnabled = callType == CallType.VIDEO,
+                        iceServerLabel = iceServerProvider.primaryLabel,
+                        statusDetail = "Signaling unavailable",
+                        failureReason = "Direct P2P call cannot connect because Supabase Realtime signaling is not configured (SUPABASE_URL / SUPABASE_ANON_KEY). STUN-only calling uses ${iceServerProvider.primaryLabel} for ICE, and requires Supabase Realtime to exchange SDP offers and ICE candidates."
+                    )
+                )
+            }
+            return
+        }
+
+        val ctx = getApplication<Application>()
+        val hasMic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
         _uiState.update {
             it.copy(
                 activeCall = ActiveCallState(
@@ -1045,21 +1319,175 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
                     peerName = peerName,
                     callType = callType,
                     status = CallStatus.RINGING,
-                    isCameraEnabled = callType == CallType.VIDEO,
-                    turnConfigured = turnReady,
-                    transportNote = transportNote
+                    isCameraEnabled = callType == CallType.VIDEO && hasCam,
+                    isSpeakerOn = callType == CallType.VIDEO,
+                    iceServerLabel = iceServerProvider.primaryLabel,
+                    statusDetail = "Joining Supabase Realtime signaling channel..."
                 )
             )
         }
 
+        signaling.joinCallSession(callId, session.accessToken)
+        startConnectionTimeoutWatchdog(callId)
+
+        webRtcEngine.startOutgoingSession(
+            isVideo = callType == CallType.VIDEO,
+            hasMicPermission = hasMic,
+            hasCameraPermission = hasCam,
+            onLocalIceCandidate = { candidate ->
+                signaling.sendIceCandidate(
+                    CallSignal.IceCandidate(
+                        callId = callId,
+                        senderId = selfUser.id,
+                        sdpMid = candidate.sdpMid ?: "0",
+                        sdpMLineIndex = candidate.sdpMLineIndex,
+                        candidate = candidate.sdp
+                    )
+                )
+            },
+            onOfferCreated = { sdpOffer ->
+                signaling.sendOffer(
+                    CallSignal.Offer(
+                        callId = callId,
+                        callerId = selfUser.id,
+                        callerName = selfUser.displayName,
+                        calleeId = peerId,
+                        callType = callType.name,
+                        sdp = sdpOffer
+                    )
+                )
+                viewModelScope.launch {
+                    supabaseClient.createCallRecord(
+                        accessToken = session.accessToken,
+                        callId = callId,
+                        callerId = selfUser.id,
+                        calleeId = peerId,
+                        callType = callType.name.lowercase(),
+                        sdpOffer = sdpOffer
+                    )
+                }
+            },
+            onError = { err ->
+                markActiveCallFailed(err)
+            }
+        )
+    }
+
+    fun acceptIncomingCall() {
+        val offer = _uiState.value.incomingCall ?: return
+        val session = activeSession ?: return
+        val selfUser = _uiState.value.currentUser ?: return
+        val ctx = getApplication<Application>()
+        val hasMic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+        _uiState.update {
+            it.copy(
+                incomingCall = null,
+                activeCall = ActiveCallState(
+                    callId = offer.callId,
+                    peerId = offer.callerId,
+                    peerName = offer.callerName,
+                    callType = offer.callType,
+                    status = CallStatus.CONNECTING,
+                    isCameraEnabled = offer.callType == CallType.VIDEO && hasCam,
+                    isSpeakerOn = offer.callType == CallType.VIDEO,
+                    iceServerLabel = iceServerProvider.primaryLabel,
+                    statusDetail = "Answering and gathering STUN ICE candidates..."
+                )
+            )
+        }
+
+        signaling.joinCallSession(offer.callId, session.accessToken)
+        startConnectionTimeoutWatchdog(offer.callId)
+
+        webRtcEngine.acceptIncomingOffer(
+            offerSdp = offer.sdpOffer,
+            isVideo = offer.callType == CallType.VIDEO,
+            hasMicPermission = hasMic,
+            hasCameraPermission = hasCam,
+            onLocalIceCandidate = { candidate ->
+                signaling.sendIceCandidate(
+                    CallSignal.IceCandidate(
+                        callId = offer.callId,
+                        senderId = selfUser.id,
+                        sdpMid = candidate.sdpMid ?: "0",
+                        sdpMLineIndex = candidate.sdpMLineIndex,
+                        candidate = candidate.sdp
+                    )
+                )
+            },
+            onAnswerCreated = { sdpAnswer ->
+                signaling.sendAnswer(
+                    calleeUserId = offer.callerId,
+                    answer = CallSignal.Answer(
+                        callId = offer.callId,
+                        senderId = selfUser.id,
+                        sdp = sdpAnswer
+                    )
+                )
+                viewModelScope.launch {
+                    supabaseClient.updateCallRecord(
+                        accessToken = session.accessToken,
+                        callId = offer.callId,
+                        status = "active",
+                        sdpAnswer = sdpAnswer
+                    )
+                }
+            },
+            onError = { err ->
+                markActiveCallFailed(err)
+            }
+        )
+    }
+
+    fun rejectIncomingCall() {
+        val offer = _uiState.value.incomingCall ?: return
+        val selfId = _uiState.value.currentUser?.id ?: return
+        signaling.sendReject(offer.callerId, offer.callId, selfId)
+        activeSession?.let { sess ->
+            viewModelScope.launch {
+                supabaseClient.updateCallRecord(sess.accessToken, offer.callId, "rejected")
+            }
+        }
+        _uiState.update { it.copy(incomingCall = null) }
+    }
+
+    fun retryActiveCall() {
+        val cur = _uiState.value.activeCall ?: return
+        webRtcEngine.close()
+        startCall(cur.peerId, cur.peerName, cur.callType)
+    }
+
+    private fun startConnectionTimeoutWatchdog(callId: String) {
+        callTimeoutJob?.cancel()
+        callTimeoutJob = viewModelScope.launch {
+            delay(25_000)
+            val cur = _uiState.value.activeCall
+            if (cur != null && cur.callId == callId && cur.status != CallStatus.ACTIVE) {
+                webRtcEngine.close()
+                _uiState.update {
+                    it.copy(
+                        activeCall = cur.copy(
+                            status = CallStatus.TIMEOUT,
+                            statusDetail = "Connection timed out after 25s",
+                            failureReason = "No direct peer-to-peer connection could be established via ${iceServerProvider.primaryLabel}. STUN-only calling may fail on symmetric NATs, mobile carrier CGNAT, or strict firewalls, or if the peer is offline."
+                        )
+                    )
+                }
+                activeSession?.let { sess ->
+                    supabaseClient.updateCallRecord(sess.accessToken, callId, "missed")
+                }
+            }
+        }
+    }
+
+    private fun startActiveCallDurationTimer(callId: String) {
         callTimerJob?.cancel()
         callTimerJob = viewModelScope.launch {
-            delay(1800)
-            _uiState.update { state ->
-                val cur = state.activeCall ?: return@update state
-                if (cur.callId == callId) state.copy(activeCall = cur.copy(status = CallStatus.ACTIVE)) else state
-            }
-            while (_uiState.value.activeCall?.callId == callId) {
+            while (_uiState.value.activeCall?.callId == callId &&
+                _uiState.value.activeCall?.status == CallStatus.ACTIVE
+            ) {
                 delay(1000)
                 _uiState.update { state ->
                     val cur = state.activeCall ?: return@update state
@@ -1071,37 +1499,90 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun markActiveCallFailed(reason: String) {
+        callTimeoutJob?.cancel()
+        callTimerJob?.cancel()
+        webRtcEngine.close()
+        _uiState.update { state ->
+            val cur = state.activeCall ?: return@update state
+            state.copy(
+                activeCall = cur.copy(
+                    status = CallStatus.FAILED,
+                    statusDetail = "Connection failed",
+                    failureReason = reason
+                )
+            )
+        }
+    }
+
     fun toggleCallMute() {
-        _uiState.update { s -> s.copy(activeCall = s.activeCall?.copy(isMuted = !s.activeCall.isMuted)) }
+        val nextMuted = !(_uiState.value.activeCall?.isMuted ?: false)
+        webRtcEngine.setMicEnabled(!nextMuted)
+        _uiState.update { s -> s.copy(activeCall = s.activeCall?.copy(isMuted = nextMuted)) }
     }
 
     fun toggleCallSpeaker() {
-        _uiState.update { s -> s.copy(activeCall = s.activeCall?.copy(isSpeakerOn = !s.activeCall.isSpeakerOn)) }
+        val nextSpeaker = !(_uiState.value.activeCall?.isSpeakerOn ?: false)
+        webRtcEngine.configureAudioRouting(nextSpeaker)
+        _uiState.update { s -> s.copy(activeCall = s.activeCall?.copy(isSpeakerOn = nextSpeaker)) }
     }
 
     fun toggleCallCamera() {
-        _uiState.update { s -> s.copy(activeCall = s.activeCall?.copy(isCameraEnabled = !s.activeCall.isCameraEnabled)) }
+        val nextEnabled = !(_uiState.value.activeCall?.isCameraEnabled ?: true)
+        webRtcEngine.setCameraEnabled(nextEnabled)
+        _uiState.update { s -> s.copy(activeCall = s.activeCall?.copy(isCameraEnabled = nextEnabled)) }
     }
 
     fun switchCallCamera() {
+        webRtcEngine.switchCamera()
         _uiState.update { s -> s.copy(activeCall = s.activeCall?.copy(isFrontCamera = !s.activeCall.isFrontCamera)) }
     }
 
     fun endActiveCall() {
+        callTimeoutJob?.cancel()
         callTimerJob?.cancel()
         val ended = _uiState.value.activeCall ?: return
+        val selfId = _uiState.value.currentUser?.id
+        if (selfId != null && SupabaseConfig.isSupabaseConfigured && activeSession != null) {
+            signaling.sendHangup(ended.callId, selfId, "Call ended by peer")
+            signaling.leaveCallSession(ended.callId)
+            val sess = activeSession!!
+            viewModelScope.launch {
+                val finalStatus = when (ended.status) {
+                    CallStatus.ACTIVE -> "ended"
+                    CallStatus.REJECTED -> "rejected"
+                    else -> "missed"
+                }
+                supabaseClient.updateCallRecord(sess.accessToken, ended.callId, finalStatus, durationSeconds = ended.elapsedSeconds)
+            }
+        }
+        webRtcEngine.close()
+
         val mins = ended.elapsedSeconds / 60
         val secs = ended.elapsedSeconds % 60
         val durationStr = String.format(Locale.US, "%02d:%02d", mins, secs)
+        val recordStatus = when (ended.status) {
+            CallStatus.ACTIVE -> CallStatus.ENDED
+            CallStatus.FAILED, CallStatus.TIMEOUT -> ended.status
+            CallStatus.REJECTED -> CallStatus.REJECTED
+            else -> CallStatus.MISSED
+        }
+        val durationLabel = when (recordStatus) {
+            CallStatus.ENDED -> durationStr
+            CallStatus.FAILED -> "Failed (P2P)"
+            CallStatus.TIMEOUT -> "Timed out"
+            CallStatus.REJECTED -> "Declined"
+            else -> "Cancelled"
+        }
         val record = CallRecord(
             id = ended.callId,
             peerId = ended.peerId,
             peerName = ended.peerName,
             callType = ended.callType,
-            status = if (ended.status == CallStatus.ACTIVE) CallStatus.ENDED else CallStatus.MISSED,
+            status = recordStatus,
             isOutgoing = true,
             timestampLabel = "Just now",
-            durationLabel = if (ended.status == CallStatus.ACTIVE) durationStr else "Cancelled"
+            durationLabel = durationLabel
         )
         _uiState.update {
             it.copy(
@@ -1199,8 +1680,11 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun logout(wipeKeys: Boolean = false) {
+        callTimeoutJob?.cancel()
         callTimerJob?.cancel()
         otpTimerJob?.cancel()
+        webRtcEngine.close()
+        signaling.disconnectAll()
         activeSession = null
         viewModelScope.launch {
             if (wipeKeys) {
@@ -1208,9 +1692,18 @@ class SamChatViewModel(application: Application) : AndroidViewModel(application)
                 privateIdentityKey = null
             }
             _uiState.value = SamUiState(
+                isInitializing = false,
                 isDarkTheme = _uiState.value.isDarkTheme,
                 toastMessage = if (wipeKeys) "Account data and local keys wiped" else "Signed out"
             )
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        callTimeoutJob?.cancel()
+        callTimerJob?.cancel()
+        signaling.disconnectAll()
+        webRtcEngine.release()
     }
 }
