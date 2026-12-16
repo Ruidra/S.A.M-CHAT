@@ -1,0 +1,6 @@
+{
+  "name": "S.A.M CHAT",
+  "description": "Private invite-only encrypted Android messaging and calling application with Supabase backend, Android Keystore identity protection, and WebRTC voice/video calls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
